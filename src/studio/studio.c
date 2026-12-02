@@ -81,6 +81,9 @@ static MapView mapFrame(Studio* studio);
 #include "screens/mainmenu.h"
 
 #include "fs.h"
+#if !defined(__EMSCRIPTEN__)
+#include "account.h"
+#endif
 
 #include "argparse.h"
 
@@ -115,6 +118,22 @@ static MapView mapFrame(Studio* studio);
 #define TIC_EDITOR_BANKS (TIC_BANKS)
 #else
 #define TIC_EDITOR_BANKS 1
+#endif
+
+#if (defined(BUILD_EDITORS) || defined(BUILD_SURF)) && defined(__EMSCRIPTEN__)
+// The web IDE has no token: the site's session is the shelf's identity, so
+// every request is attempted and a 401 is the sign-in hint.
+static bool webSignedIn(void* data)
+{
+    (void)data;
+    return true;
+}
+
+static const char* webToken(void* data)
+{
+    (void)data;
+    return "";
+}
 #endif
 
 typedef struct
@@ -310,6 +329,10 @@ struct Studio
 
 #if defined(BUILD_EDITORS) || defined(BUILD_SURF)
     tic_net* net;
+#if !defined(__EMSCRIPTEN__)
+    // The member's account: NULL in the wasm IDE, which has its own change.
+    tic_account* account;
+#endif
 #endif
 
     Start* start;
@@ -997,14 +1020,15 @@ void gotoCode(Studio* studio)
 #if defined(BUILD_SURF)
 // The browser's host side: the cart loads and the exits it asks for, as
 // one-line wrappers, so the screen keeps its decisions.
-static void surfLoadCart(void* host, const char* name)
+static void surfLoadCart(void* host, const char* name, s32 token, fs_done_cb done, void* data)
 {
-    studioLoadCart(host, name);
+    studioLoadCartAsync(host, name, token, done, data);
 }
 
-static void surfLoadByHash(void* host, const char* name, const char* hash, const char* section, fs_done_callback done, void* data)
+// The like carries the item's token; the filesystem adds the account's bearer.
+static void surfLikeCart(void* host, s32 token, SurfLikeDone done, void* data)
 {
-    studioLoadByHash(host, name, hash, section, done, data);
+    tic_fs_like(studio_fs(host), token, done, data);
 }
 
 static void surfAutoSave(void* host)
@@ -1032,6 +1056,17 @@ static bool surfIsActive(void* host)
     return getStudioMode(host) == TIC_SURF_MODE;
 }
 
+// The site's own page for a listed cart: the screen hands the item's token and
+// the host builds the address.
+static void surfOpenPage(void* host, s32 token)
+{
+    (void)host;
+
+    char url[TICNAME_MAX];
+    snprintf(url, sizeof url, TIC_WEBSITE "/play?cart=%i", token);
+    tic_sys_open_url(url);
+}
+
 // The confirm's answer is the screen's own callback; the dialog holds it until
 // one of its items is picked.
 typedef struct
@@ -1056,22 +1091,21 @@ static void surfConfirmLoadCart(void* host, SurfConfirm callback, void* data)
     confirmLoadCart(host, surfConfirmAnswered, confirm);
 }
 
-// What the browser gets once: its filesystem, its net and config, and the
-// actions.
+// What the browser gets once: its filesystem and config, and the actions.
 static SurfDeps surfDeps(Studio* studio)
 {
     return (SurfDeps){
         .host = studio,
         .tic = studio->tic,
         .fs = studio->fs,
-        .net = studio->net,
         .config = studio->config,
 
         .loadCart = surfLoadCart,
-        .loadByHash = surfLoadByHash,
         .autoSave = surfAutoSave,
         .cartChanged = surfCartChanged,
         .confirmLoadCart = surfConfirmLoadCart,
+        .openItemPage = surfOpenPage,
+        .likeCart = surfLikeCart,
         .run = surfRun,
         .exit = surfExit,
         .isActive = surfIsActive,
@@ -1237,16 +1271,16 @@ static void menuEnter(Studio* studio, EditorMode from)
 static void consoleEnter(Studio* studio, EditorMode from)
 {
 #if defined(BUILD_SURF)
-    // The console hands the browser over: end its command, or its active flag
-    // stays false and the shortcuts it gates never come back.
+    // The console hands the browser over: end its command so the shortcuts return.
     if(from == TIC_SURF_MODE)
+    {
         console_done(studio->console);
-    else
-        (void)studio;
-#else
-    (void)studio;
-    (void)from;
+        return;
+    }
 #endif
+
+    console_refresh(studio->console);
+    (void)from;
 }
 
 static void worldEnter(Studio* studio, EditorMode from)
@@ -1316,6 +1350,10 @@ static void studioApply(Studio* studio, ModeState* state, const ModeAction* acti
 #if !defined(BUILD_EDITORS)
     (void)intent;
 #else
+    // The character map is the code editor's overlay; another screen hides it.
+    if(from == TIC_CODE_MODE && target != from)
+        codePickerHide(studio->code);
+
     if(intent != StudioGoResume)
     {
         // The music editor's tab toggles when its own mode is asked for.
@@ -1359,6 +1397,9 @@ static void studioEscape(Studio* studio)
         return;
 
 #if defined(BUILD_EDITORS)
+    if(studio->mode == TIC_CODE_MODE && codePickerEscape(studio->code))
+        return;
+
     if(studio->mode == TIC_CODE_MODE && studio->code->mode != TEXT_EDIT_MODE)
     {
         studio->code->escape(studio->code);
@@ -1940,16 +1981,6 @@ void runGame(Studio* studio, RunOrigin origin)
 }
 
 #if defined(BUILD_EDITORS)
-// The cart a fetch found is in the machine and taken as the host's own by the
-// time this is called; all that is left is telling the console it arrived.
-static void onConsoleFetched(void* data)
-{
-    Studio* studio = data;
-
-    ConsoleAnswer answer = {.name = studioCart(studio)->name};
-    console_answer(studio->console, &answer);
-}
-
 // The dialog the console asked for has been answered; its own flow continues
 // from there, whichever of its commands wanted one.
 static void onConsoleConfirmed(Studio* studio, bool yes, void* data)
@@ -1959,10 +1990,30 @@ static void onConsoleConfirmed(Studio* studio, bool yes, void* data)
     console_answer(studio->console, &answer);
 }
 
-// What the console asks the host for: it reports, and this does it and answers.
+// What the console asked the host for: it reports, and this does it and answers.
 // A move is answered on the spot, and the answer can lead to the next ask — a
-// dialog, then the load it confirmed — while a cart fetched by hash is answered
-// later, from wherever it arrives.
+// dialog, then the load it confirmed.
+typedef struct
+{
+    Studio* studio;
+    ConsoleAnswer answer;
+} ConsoleSave;
+
+static void onConsoleSaved(const char* name, fs_result result, void* data)
+{
+    (void)name;
+
+    ConsoleSave* save = data;
+    Studio* studio = save->studio;
+
+    save->answer.result = result;
+    save->answer.name = studioCart(studio)->name;
+
+    console_answer(studio->console, &save->answer);
+
+    free(save);
+}
+
 static void serveConsole(Studio* studio)
 {
     ConsoleAsk ask;
@@ -2016,15 +2067,21 @@ static void serveConsole(Studio* studio)
                 break;
 
             case CONSOLE_ASK_CART_SAVE:
-                answer.save = studioSaveCart(studio, ask.name);
-                answer.name = studioCart(studio)->name;
-                break;
+            {
+                ConsoleSave* save = calloc(1, sizeof(ConsoleSave));
 
-            case CONSOLE_ASK_CART_FETCH:
-                // Answered from the fetch's own callback, not here.
+                if(!save)
+                {
+                    answer.result = (fs_result){FS_IO, "out of memory"};
+                    break;
+                }
+
+                // The answer comes when the filesystem has written the cart.
+                save->studio = studio;
                 answered = false;
-                studioLoadByHash(studio, ask.name, ask.hash, ask.section, onConsoleFetched, studio);
+                studioSaveCart(studio, ask.name, onConsoleSaved, save);
                 break;
+            }
 
             // Both answer with the written path, or nothing when they could not
             // write it.
@@ -2044,38 +2101,45 @@ static void serveConsole(Studio* studio)
     }
 }
 
+static void onProjectSaved(const char* name, fs_result result, void* data)
+{
+    Studio* studio = data;
+
+    if(result.code != FS_OK)
+    {
+        showPopupMessage(studio, result.message ? result.message : "error: file not saved :(");
+        return;
+    }
+
+    if(!name || !*name)
+        name = studio->rom.name;
+
+    char buffer[STUDIO_TEXT_BUFFER_WIDTH];
+    char str_saved[] = " saved :)";
+
+    s32 name_len = (s32)strlen(name);
+    if(name_len + strlen(str_saved) > sizeof(buffer))
+    {
+        char subbuf[sizeof(buffer) - sizeof(str_saved) - 5];
+        memset(subbuf, '\0', sizeof subbuf);
+        strncpy(subbuf, name, sizeof subbuf - 1);
+
+        snprintf(buffer, sizeof buffer, "%s[...]%s", subbuf, str_saved);
+    }
+    else
+    {
+        snprintf(buffer, sizeof buffer, "%.*s%s",
+                 (s32)(sizeof buffer - sizeof str_saved), name, str_saved);
+    }
+
+    showPopupMessage(studio, buffer);
+}
+
 void saveProject(Studio* studio)
 {
     if(getConfig(studio)->trim) trimWhitespace(studio->code);
 
-    CartSaveResult rom = studioSaveCart(studio, NULL);
-
-    if(rom == CART_SAVE_OK)
-    {
-        char buffer[STUDIO_TEXT_BUFFER_WIDTH];
-        char str_saved[] = " saved :)";
-
-        s32 name_len = (s32)strlen(studio->rom.name);
-        if(name_len + strlen(str_saved) > sizeof(buffer))
-        {
-            char subbuf[sizeof(buffer) - sizeof(str_saved) - 5];
-            memset(subbuf, '\0', sizeof subbuf);
-            strncpy(subbuf, studio->rom.name, sizeof subbuf - 1);
-
-            snprintf(buffer, sizeof buffer, "%s[...]%s", subbuf, str_saved);
-        }
-        else
-        {
-            snprintf(buffer, sizeof buffer, "%.*s%s",
-                     (s32)(sizeof buffer - sizeof str_saved), studio->rom.name, str_saved);
-        }
-
-        showPopupMessage(studio, buffer);
-    }
-    else if(rom == CART_SAVE_MISSING_NAME)
-        showPopupMessage(studio, "error: missing cart name :(");
-    else
-        showPopupMessage(studio, "error: file not saved :(");
+    studioSaveCart(studio, NULL, onProjectSaved, studio);
 }
 
 static void setCoverImage(Studio* studio)
@@ -2137,8 +2201,9 @@ static void generateScreenshotName(Studio* studio, const char* extension, char f
     // --- Format the timestamp string ---
     char timestamp[32] = {0};
 
-    // Format as -yymmdd-hhmmss
-    strftime(timestamp, sizeof(timestamp), "-%y%m%d-%H%M%S", &tm_local);
+    // Format as -yymmdd-hhmmss; a cart with no name takes the stamp alone,
+    // with no leading dash.
+    strftime(timestamp, sizeof(timestamp), baseLen ? "-%y%m%d-%H%M%S" : "%y%m%d-%H%M%S", &tm_local);
 
     // Append milliseconds
     size_t len = strlen(timestamp);
@@ -2163,7 +2228,7 @@ static void stopVideoRecord(Studio* studio)
     generateScreenshotName(studio, ".gif", filename);
 
     // Now that it has found an available filename, save it.
-    if(tic_fs_save(studio->fs, filename, result.data, (s32)(result.dataSize), true))
+    if(fs_write(tic_fs_path(studio->fs, filename), result.data, (s32)(result.dataSize)))
     {
         char msg[TICNAME_MAX + sizeof " saved :)"];
         sprintf(msg, "%s saved :)", filename);
@@ -2437,7 +2502,8 @@ static void processShortcuts(Studio* studio)
     {
         if(enterWasPressedOnce(studio)) gotoFullscreen(studio);
 #if defined(BUILD_EDITORS)
-        else if(studio->mode != TIC_RUN_MODE && studio->config->data.keyboardLayout != tic_layout_azerty)
+        else if(studio->mode != TIC_RUN_MODE && studio->config->data.keyboardLayout != tic_layout_azerty && !ctrl &&
+                (studio->mode != TIC_CODE_MODE || !keyboard_text_typed(studio->tic)))
         {
 #ifndef KEYBOARD_LAYOUT_ES
             if(keyboard_pressed_once(studio->tic, tic_key_grave))
@@ -2597,10 +2663,15 @@ static void drawBitIconRaw(Studio* studio, u32* frame, s32 sx, s32 sy, s32 id, t
     const tic_bank* bank = &getConfig(studio)->cart->bank0;
 
     u32* dst = frame + sx + sy * TIC80_FULLWIDTH;
-    for(s32 src = 0; src != TIC_SPRITESIZE * TIC_SPRITESIZE; dst += TIC80_FULLWIDTH - TIC_SPRITESIZE)
-        for(s32 i = 0; i != TIC_SPRITESIZE; ++i, ++dst)
-            if(tic_tool_peek4(&bank->tiles.data[id].data, src++))
-                *dst = tic_rgba(&bank->palette.vbank0.colors[color]);
+
+    for(s32 row = 0; row < TIC_SPRITESIZE; row++, dst += TIC80_FULLWIDTH)
+    {
+        const u8 bits = ui_cell_row(&bank->tiles, id, row);
+
+        for(s32 col = 0; col < TIC_SPRITESIZE; col++)
+            if(bits & (1 << col))
+                dst[col] = tic_rgba(&bank->palette.vbank0.colors[color]);
+    }
 }
 
 static void drawRecordLabel(Studio* studio, u32* frame, s32 sx, s32 sy)
@@ -2839,37 +2910,10 @@ static void updateSystemFont(Studio* studio)
 {
     tic_mem* tic = studio->tic;
 
-    studio->systemFont = (tic_font){
-        .regular =
-            {
-                {0},
-                {
-                    {
-                        .width = TIC_FONT_WIDTH,
-                        .height = TIC_FONT_HEIGHT,
-                    },
-                },
-            },
-        .alt =
-            {
-                {0},
-                {
-                    {
-                        .width = TIC_ALTFONT_WIDTH,
-                        .height = TIC_FONT_HEIGHT,
-                    },
-                },
-            }};
+    ui_font_cells(&studio->systemFont, &studio->config->cart->bank0.sprites);
 
-    u8* dst = (u8*)&studio->systemFont;
-
-    for(s32 i = 0; i < TIC_FONT_CHARS * 2; i++)
-        for(s32 y = 0; y < TIC_SPRITESIZE; y++)
-            for(s32 x = 0; x < TIC_SPRITESIZE; x++)
-                if(tic_tool_peek4(&studio->config->cart->bank0.sprites.data[i], TIC_SPRITESIZE * y + x))
-                    dst[i * BITS_IN_BYTE + y] |= 1 << x;
-
-    tic->ram->font = studio->systemFont;
+    tic->ram->font = studio->systemFont.regular;
+    tic->ram->fontAlt = studio->systemFont.alt;
 }
 
 static void configChanged(void* host)
@@ -3047,6 +3091,24 @@ static void doCodeImport(Studio* studio)
 }
 #endif
 
+// The hand closes its finger while a mouse button is held. btns also carries
+// the wheel deltas and the relative bit, so only the button bits count.
+static tic_cursor cursorSprite(const Studio* studio)
+{
+    const tic_mem* tic = studio->tic;
+    const u16 buttons = (1 << tic_mouse_left) | (1 << tic_mouse_middle) | (1 << tic_mouse_right);
+
+    if(tic->ram->vram.vars.cursor.system && tic->ram->vram.vars.cursor.sprite == tic_cursor_hand &&
+       (tic->ram->input.mouse.btns & buttons))
+        return tic_cursor_hand_pressed;
+
+    return tic->ram->vram.vars.cursor.sprite;
+}
+
+// The config cart keeps the cursor art in its tiles bank, after the touch art,
+// so the sprite bank's first cells stay the font's blank control characters.
+#define CURSOR_TILE_FIRST 53
+
 static void blitCursor(Studio* studio)
 {
     tic_mem* tic = studio->tic;
@@ -3056,25 +3118,27 @@ static void blitCursor(Studio* studio)
     // that height the cursor's spans would run off the end of the framebuffer.
     if(studio->mouse.idle < CURSOR_HIDE_TICKS && tic->input.mouse && !m->relative && (s32)m->y < TIC80_FULLHEIGHT)
     {
-        s32 sprite = CLAMP(tic->ram->vram.vars.cursor.sprite, 0, TIC_BANK_SPRITES - 1);
+        s32 sprite = CLAMP(cursorSprite(studio), 0, TIC_BANK_SPRITES - 1);
         const tic_bank* bank = &tic->cart.bank0;
+        const tic_tile* tile = &bank->sprites.data[sprite];
 
         tic_point hot = {0};
 
         if(tic->ram->vram.vars.cursor.system)
         {
             bank = &getConfig(studio)->cart->bank0;
+            tile = &bank->tiles.data[CURSOR_TILE_FIRST + sprite];
             hot = (tic_point[]){
                 {0, 0},
                 {3, 0},
                 {2, 3},
-            }[CLAMP(sprite, 0, 2)];
+                {3, 0},
+            }[CLAMP(sprite, 0, 3)];
         }
         else if(sprite == 0)
             return;
 
         const tic_palette* pal = &bank->palette.vbank0;
-        const tic_tile* tile = &bank->sprites.data[sprite];
 
         tic_point s = {m->x - hot.x, m->y - hot.y};
         u32* dst = tic->product.screen + TIC80_FULLWIDTH * s.y + s.x;
@@ -3116,24 +3180,40 @@ bool studioLoadCart(Studio* studio, const char* path)
     return rom_load_cart(&studio->romDeps, path);
 }
 
+void studioLoadCartAsync(Studio* studio, const char* path, s32 token, fs_done_cb done, void* data)
+{
+    rom_load_cart_async(&studio->romDeps, path, token, done, data);
+}
+
 void studioReloadCart(Studio* studio)
 {
     rom_reload_cart(&studio->romDeps);
 }
 
-void studioLoadByHash(Studio* studio, const char* name, const char* hash, const char* section, fs_done_callback callback, void* data)
+void studioSaveCart(Studio* studio, const char* name, rom_save_done done, void* data)
 {
-    rom_load_by_hash(&studio->romDeps, name, hash, section, callback, data);
+    rom_save_cart(&studio->romDeps, name, done, data);
 }
 
-CartSaveResult studioSaveCart(Studio* studio, const char* name)
+static void onAutoSaved(const char* name, fs_result result, void* data)
 {
-    return rom_save_cart(&studio->romDeps, name);
+    (void)name;
+
+#if defined(BUILD_EDITORS)
+    if(result.code != FS_OK)
+        showPopupMessage((Studio*)data, result.message ? result.message : "the cart was not saved");
+#else
+    (void)data;
+
+    // A build without the popup reports the refusal where its other errors go.
+    if(result.code != FS_OK)
+        fprintf(stderr, "error: %s\n", result.message ? result.message : "the cart was not saved");
+#endif
 }
 
-CartSaveResult studioAutoSave(Studio* studio)
+void studioAutoSave(Studio* studio)
 {
-    return rom_autosave(&studio->romDeps);
+    rom_autosave(&studio->romDeps, onAutoSaved, studio);
 }
 
 const tic_mem* studio_mem(Studio* studio)
@@ -3221,23 +3301,25 @@ void studio_tick(Studio* studio, tic80_input input)
         if(studio->mode != TIC_RUN_MODE)
         {
             memcpy(tic->ram->vram.palette.data, getConfig(studio)->cart->bank0.palette.vbank0.data, sizeof(tic_palette));
-            tic->ram->font = studio->systemFont;
+            tic->ram->font = studio->systemFont.regular;
+            tic->ram->fontAlt = studio->systemFont.alt;
         }
 
 #if defined(BUILD_RENDER_CACHE)
         tic80_mouse* m = &tic->ram->input.mouse;
+        tic_cursor cursor = cursorSprite(studio);
         bool mouse_visible = (studio->mouse.idle < CURSOR_HIDE_TICKS && tic->input.mouse && !m->relative && (s32)m->y < TIC80_FULLHEIGHT);
         if(mouse_visible || studio->mouse.prev.visible)
         {
             if(m->x != studio->mouse.prev.x || m->y != studio->mouse.prev.y ||
-               tic->ram->vram.vars.cursor.sprite != studio->mouse.prev.sprite ||
+               cursor != studio->mouse.prev.sprite ||
                tic->ram->vram.vars.cursor.system != studio->mouse.prev.system ||
                mouse_visible != studio->mouse.prev.visible)
             {
                 tic_core_invalidate(tic);
                 studio->mouse.prev.x = m->x;
                 studio->mouse.prev.y = m->y;
-                studio->mouse.prev.sprite = tic->ram->vram.vars.cursor.sprite;
+                studio->mouse.prev.sprite = cursor;
                 studio->mouse.prev.system = tic->ram->vram.vars.cursor.system;
                 studio->mouse.prev.visible = mouse_visible;
             }
@@ -3361,6 +3443,12 @@ void exitGame(Studio* studio)
 void studio_delete(Studio* studio)
 {
     {
+#if defined(BUILD_EDITORS) || defined(BUILD_SURF)
+        // The transport goes first: a pending request's callback must not
+        // reach a screen or the account after they are freed.
+        tic_net_close(studio->net);
+#endif
+
 #if defined(BUILD_EDITORS)
         for(s32 i = 0; i < TIC_EDITOR_BANKS; i++)
         {
@@ -3382,6 +3470,10 @@ void studio_delete(Studio* studio)
         surf_free(studio->surf);
 #endif
 
+#if (defined(BUILD_EDITORS) || defined(BUILD_SURF)) && !defined(__EMSCRIPTEN__)
+        tic_account_close(studio->account);
+#endif
+
         start_free(studio->start);
         run_free(studio->run);
         freeConfig(studio->config);
@@ -3392,9 +3484,6 @@ void studio_delete(Studio* studio)
 
     tic_core_close(studio->tic);
 
-#if defined(BUILD_EDITORS) || defined(BUILD_SURF)
-    tic_net_close(studio->net);
-#endif
 #if defined(BUILD_EDITORS)
     free(studio->video.buffer);
     if(studio->bytebattle.exp) free(studio->bytebattle.exp);
@@ -3648,6 +3737,15 @@ Studio* studio_create(s32 argc, char** argv, s32 samplerate, tic80_pixel_color_f
         }
     }
 
+#if (defined(BUILD_EDITORS) || defined(BUILD_SURF)) && !defined(__EMSCRIPTEN__)
+    studio->account = tic_account_create(studio->fs, studio->net);
+#elif (defined(BUILD_EDITORS) || defined(BUILD_SURF)) && defined(__EMSCRIPTEN__)
+    tic_fs_set_remote(studio->fs, &(tic_fs_remote){
+                                      .signed_in = webSignedIn,
+                                      .token = webToken,
+                                  });
+#endif
+
     {
 
 #if defined(BUILD_EDITORS)
@@ -3764,6 +3862,9 @@ Studio* studio_create(s32 argc, char** argv, s32 samplerate, tic80_pixel_color_f
         .tic = studio->tic,
         .fs = studio->fs,
         .net = studio->net,
+#if !defined(__EMSCRIPTEN__)
+        .account = studio->account,
+#endif
         .config = getConfig(studio),
         .mouse = studio->mouse.state,
         .view = &studio->consoleView,

@@ -373,6 +373,13 @@ static void testTab(void)
     assert(text_do_tab(&Text_, true, false));
     assert(strcmp(Buffer, "x\n") == 0);
 
+    // The stops count glyphs: │ is one column and three bytes.
+    setup("\xE2\x94\x82\n");
+    Text_.cursor.position = Buffer + 3;
+
+    assert(text_do_tab(&Text_, false, false));
+    assert(strcmp(Buffer, "\xE2\x94\x82   \n") == 0);
+
     Options.spacesForTab = false;
 
     puts("tab ok");
@@ -441,6 +448,190 @@ static void testTrim(void)
     puts("trim ok");
 }
 
+static const char Box[] = "\xE2\x94\x82"; // U+2502, three bytes
+
+static void testUtf8(void)
+{
+    // A code point is one cell: "a│b" is three columns, five bytes.
+    setup("a"
+          "\xE2\x94\x82"
+          "b\n");
+
+    assert(text_columns(Buffer, Buffer + strlen(Buffer)) == 4);
+    assert(text_next(Buffer) == Buffer + 1);
+    assert(text_next(Buffer + 1) == Buffer + 4);
+    assert(text_next(Buffer + 4) == Buffer + 5);
+    assert(text_prev(Buffer, Buffer + 4) == Buffer + 1);
+    assert(text_prev(Buffer, Buffer + 1) == Buffer);
+
+    Text_.cursor.position = Buffer + 1;
+    rightColumn(&Text_);
+    assert(Text_.cursor.position == Buffer + 4);
+    assert(Text_.cursor.column == 2);
+
+    rightColumn(&Text_);
+    assert(Text_.cursor.position == Buffer + 5);
+    assert(Text_.cursor.column == 3);
+
+    leftColumn(&Text_);
+    assert(Text_.cursor.position == Buffer + 4);
+    assert(Text_.cursor.column == 2);
+
+    // A caret inside a sequence snaps to its first byte.
+    assert(text_snap(Buffer, Buffer + 3) == Buffer + 1);
+    assert(text_snap(Buffer, Buffer + 4) == Buffer + 4);
+
+    // Up and down keep the code point column.
+    Text_.cursor.position = Buffer + 4;
+    downLine(&Text_);
+    assert(Text_.cursor.position == Buffer + strlen(Buffer));
+
+    // Backspace removes the whole character, and one undo restores it.
+    Text_.cursor.position = Buffer + 4;
+    text_backspace_char(&Text_);
+    assert(strcmp(Buffer, "ab\n") == 0);
+    assert(Text_.cursor.position == Buffer + 1);
+
+    text_undo(&Text_);
+    assert(strcmp(Buffer, "a"
+                          "\xE2\x94\x82"
+                          "b\n") == 0);
+
+    // Delete removes the whole character too, the caret staying before it.
+    setup("a"
+          "\xE2\x94\x82"
+          "b\n");
+    Text_.cursor.position = Buffer + 1;
+    text_delete_char(&Text_);
+    assert(strcmp(Buffer, "ab\n") == 0);
+    assert(Text_.cursor.position == Buffer + 1);
+
+    // A selection over a character deletes all of its bytes.
+    setup("a"
+          "\xE2\x94\x82"
+          "b\n");
+    Text_.cursor.position = Buffer + 4;
+    Text_.cursor.selection = Buffer + 1;
+    assert(replaceSelection(&Text_));
+    assert(strcmp(Buffer, "ab\n") == 0);
+    assert(Text_.cursor.position == Buffer + 1);
+
+    // An insert adds the UTF-8 bytes; the column counts one cell.
+    setup("ab\n");
+    Text_.cursor.position = Buffer + 1;
+    insertCode(&Text_, Text_.cursor.position, Box);
+    Text_.cursor.position += (s32)strlen(Box);
+    history(&Text_);
+    updateColumn(&Text_);
+
+    assert(strcmp(Buffer, "a"
+                          "\xE2\x94\x82"
+                          "b\n") == 0);
+    assert(Text_.cursor.column == 2);
+    assert(Text_.cursor.position == Buffer + 4);
+
+    // The per-byte state follows the whole character through an undo.
+    parseSyntaxColor(&Text_);
+    text_undo(&Text_);
+    assert(strcmp(Buffer, "ab\n") == 0);
+
+    // A line start snaps out of a multi-byte first character.
+    setup("\xE2\x94\x82"
+          "a\n");
+    Text_.cursor.position = Buffer + 4;
+    startLine(&Text_);
+    assert(Text_.cursor.position == Buffer);
+    assert(Text_.cursor.column == 0);
+
+    // An unknown byte sequence steps one byte: no boundary is invented.
+    static const char Invalid[] = {(char)0x80, 'a', 0};
+    assert(text_next(Invalid) == Invalid + 1);
+    assert(text_prev(Invalid, Invalid + 1) == Invalid);
+    assert(text_snap(Invalid, Invalid + 1) == Invalid + 1);
+    assert(text_columns(Invalid, Invalid + 2) == 2);
+
+    static const char Overlong[] = {(char)0xC0, (char)0x80, 'a', 0};
+    assert(text_next(Overlong) == Overlong + 1);
+    assert(text_next(Overlong + 1) == Overlong + 2);
+
+    static const char Truncated[] = {(char)0xE2, (char)0x94, 0};
+    assert(text_next(Truncated) == Truncated + 1);
+    assert(text_next(Truncated + 1) == Truncated + 2);
+
+    static const char Surrogate[] = {(char)0xED, (char)0xA0, (char)0x80, 'a', 0};
+    static const char LowOverlong[] = {(char)0xE0, (char)0x80, (char)0x80, 'a', 0};
+    static const char HighOverlong[] = {(char)0xF0, (char)0x8F, (char)0xBF, (char)0xBF, 'a', 0};
+    static const char TooHigh[] = {(char)0xF4, (char)0x90, (char)0x80, (char)0x80, 'a', 0};
+    assert(text_next(Surrogate) == Surrogate + 1);
+    assert(text_next(LowOverlong) == LowOverlong + 1);
+    assert(text_next(HighOverlong) == HighOverlong + 1);
+    assert(text_next(TooHigh) == TooHigh + 1);
+
+    // An invalid byte is the cart's own: the model keeps the bytes it was
+    // given instead of rewriting them to valid UTF-8.
+    setup("\x80"
+          "a");
+    assert(strcmp(Buffer, "\x80"
+                          "a") == 0);
+    assert(text_next(Buffer) == Buffer + 1);
+    assert(text_columns(Buffer, Buffer + 2) == 2);
+
+    // The last valid code point is one character.
+    setup("\xF4\x8F\xBF\xBF");
+    assert(text_next(Buffer) == Buffer + 4);
+    assert(text_columns(Buffer, Buffer + 4) == 1);
+
+    puts("utf8 ok");
+}
+
+static void testUtf8Syntax(void)
+{
+    // The whole character is a comment, its continuation bytes included.
+    setup("-- "
+          "\xE2\x94\x82"
+          " note\n");
+    parseSyntaxColor(&Text_);
+
+    assert(getState(&Text_, Buffer + 3)->syntax == SyntaxType_COMMENT);
+    assert(getState(&Text_, Buffer + 4)->syntax == SyntaxType_COMMENT);
+    assert(getState(&Text_, Buffer + 5)->syntax == SyntaxType_COMMENT);
+
+    // And a string, where the language delimits one.
+    setup("\""
+          "\xE2\x94\x82"
+          "\"\n");
+    parseSyntaxColor(&Text_);
+    assert(getState(&Text_, Buffer + 1)->syntax == SyntaxType_STRING);
+    assert(getState(&Text_, Buffer + 2)->syntax == SyntaxType_STRING);
+    assert(getState(&Text_, Buffer + 3)->syntax == SyntaxType_STRING);
+
+    puts("utf8 syntax ok");
+}
+
+// A source at the buffer's edge keeps every byte: binary long strings are
+// ordinary cart code, not text the model may rewrite.
+static void testRawSource(void)
+{
+    text_free(&Text_);
+    memset(Buffer, 0, sizeof Buffer);
+
+    const s32 size = TIC_CODE_SIZE - 1;
+
+    memset(Buffer, 'A', size - 1);
+    Buffer[size - 1] = (char)0xFF;
+    Buffer[size] = '\0';
+
+    text_init(&Text_, Buffer, Options, NULL, NULL);
+
+    assert(strlen(Buffer) == (size_t)size);
+    assert(Buffer[size - 1] == (char)0xFF);
+    assert(Buffer[size - 2] == 'A');
+    assert(text_next(Buffer + size - 1) == Buffer + size);
+
+    text_free(&Text_);
+    puts("raw source ok");
+}
+
 int main(void)
 {
     testCap();
@@ -456,6 +647,9 @@ int main(void)
     testDuplicate();
     testLines();
     testTrim();
+    testUtf8();
+    testUtf8Syntax();
+    testRawSource();
 
     return 0;
 }

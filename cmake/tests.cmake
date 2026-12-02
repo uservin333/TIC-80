@@ -71,6 +71,12 @@ if(BUILD_TESTS)
     add_executable(sgamepad-hid-test ${CMAKE_SOURCE_DIR}/tests/sgamepad_hid.c)
     tic80_add_test(sgamepad-hid-test)
 
+    # The mapping table is data and its parser and matcher are pure functions:
+    # a reference string and a pad's ids are all a test needs to hold the
+    # generated table and the grammar together.
+    add_executable(sgamepad-map-test ${CMAKE_SOURCE_DIR}/tests/sgamepad_map.c)
+    tic80_add_test(sgamepad-map-test)
+
     # The studio's sound is a module of its own, and links with the core alone:
     # nothing the test reaches goes near the studio, and its header names only
     # the core, so no build directory is needed here either.
@@ -91,6 +97,12 @@ if(BUILD_TESTS)
 
     target_link_libraries(ui-test PRIVATE tic80core)
     tic80_add_test(ui-test)
+
+    # The font's code point table and its UTF-8 conversion: pure functions and
+    # the regular face the core builds, so the core alone is enough.
+    add_executable(fontmap-test ${CMAKE_SOURCE_DIR}/tests/fontmap.c)
+    target_link_libraries(fontmap-test PRIVATE tic80core)
+    tic80_add_test(fontmap-test)
 
     # The keyboard links with the core alone as well, and the platform call it
     # makes is the test's own to answer. That call is declared in system.h,
@@ -199,6 +211,7 @@ if(BUILD_TESTS)
     add_executable(console-test
         ${CMAKE_SOURCE_DIR}/tests/console.c
         ${CMAKE_SOURCE_DIR}/src/studio/screens/console.c
+        ${CMAKE_SOURCE_DIR}/src/studio/account.c
         ${CMAKE_SOURCE_DIR}/src/studio/keyboard.c
         ${CMAKE_SOURCE_DIR}/src/studio/mouse.c
         ${CMAKE_SOURCE_DIR}/src/studio/ui.c
@@ -209,6 +222,9 @@ if(BUILD_TESTS)
     )
 
     target_include_directories(console-test PRIVATE ${CMAKE_BINARY_DIR} ${THIRDPARTY_DIR}/jsmn)
+    # The console is an editors screen, and the filesystem's remote mounts are
+    # compiled under the same condition.
+    target_compile_definitions(console-test PRIVATE BUILD_EDITORS)
     target_link_libraries(console-test PRIVATE tic80core zip)
     tic80_add_test(console-test)
 
@@ -218,7 +234,6 @@ if(BUILD_TESTS)
     add_executable(studio-services-test
         ${CMAKE_SOURCE_DIR}/tests/studio_services.c
         ${CMAKE_SOURCE_DIR}/src/studio/fs.c
-        ${CMAKE_SOURCE_DIR}/src/studio/net.c
         ${CMAKE_SOURCE_DIR}/src/studio/config.c
         ${CMAKE_SOURCE_DIR}/src/studio/rom.c
         ${CMAKE_SOURCE_DIR}/src/ext/json.c
@@ -231,6 +246,72 @@ if(BUILD_TESTS)
     target_link_libraries(studio-services-test PRIVATE tic80core zip)
     tic80_add_test(studio-services-test)
 
+    # The filesystem's provider contract: the core, the json it parses and the
+    # zip the cart service links, with no studio.c anywhere. The link set is
+    # the assertion — a call into the studio would fail to link here.
+    add_executable(fs-test
+        ${CMAKE_SOURCE_DIR}/tests/fs.c
+        ${CMAKE_SOURCE_DIR}/src/studio/fs.c
+        ${CMAKE_SOURCE_DIR}/src/ext/json.c
+    )
+
+    target_include_directories(fs-test PRIVATE ${CMAKE_BINARY_DIR} ${THIRDPARTY_DIR}/jsmn)
+    # The site provider is behind the editors/browser guard in fs.c.
+    target_compile_definitions(fs-test PRIVATE BUILD_EDITORS)
+    target_link_libraries(fs-test PRIVATE tic80core zip)
+    get_target_property(FS_TEST_LIBS fs-test LINK_LIBRARIES)
+    if(FS_TEST_LIBS MATCHES "tic80studio")
+        message(FATAL_ERROR "fs-test must not link the studio")
+    endif()
+    tic80_add_test(fs-test)
+
+    # The get bridge over the request primitive: tests/net.c holds the fake
+    # primitive, net.c built with NET_TEST supplies only tic_net_get, and the
+    # translation of 200, a 4xx status, a transport error and progress is
+    # asserted. No backend, no core, no socket.
+    add_executable(net-test
+        ${CMAKE_SOURCE_DIR}/tests/net.c
+        ${CMAKE_SOURCE_DIR}/src/studio/net.c
+    )
+
+    target_compile_definitions(net-test PRIVATE NET_TEST)
+    tic80_add_test(net-test)
+
+    # The desktop transport over the wire: the naett backend against a local
+    # HTTP server started by the test, which checks the method, the headers and
+    # the body it receives, and that a 200 and a 409 both deliver their status
+    # and body. A closed port is the transport error.
+    if(USE_NAETT)
+        add_executable(net-naett-test
+            ${CMAKE_SOURCE_DIR}/tests/net_naett.c
+            ${CMAKE_SOURCE_DIR}/src/studio/net.c
+        )
+
+        target_compile_definitions(net-naett-test PRIVATE USE_NAETT)
+        target_link_libraries(net-naett-test PRIVATE naett)
+
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(net-naett-test PRIVATE pthread)
+        endif()
+
+        tic80_add_test(net-naett-test)
+    endif()
+
+    # The account without the studio: the token file under the unversioned
+    # path, the pairing state machine over a held fake network, logout's
+    # revoke and the 401 path. The filesystem is a real one on a temporary
+    # root; no studio.c, no socket.
+    add_executable(account-test
+        ${CMAKE_SOURCE_DIR}/tests/account.c
+        ${CMAKE_SOURCE_DIR}/src/studio/account.c
+        ${CMAKE_SOURCE_DIR}/src/studio/fs.c
+        ${CMAKE_SOURCE_DIR}/src/ext/json.c
+    )
+
+    target_include_directories(account-test PRIVATE ${CMAKE_BINARY_DIR} ${THIRDPARTY_DIR}/jsmn)
+    target_compile_definitions(account-test PRIVATE BUILD_EDITORS)
+    tic80_add_test(account-test)
+
     # The code editor's text model links with the history module alone: the
     # buffer, the state array, the cap and the caret are driven without the
     # studio, a machine or a screen. The PRO target compiles the same model
@@ -238,6 +319,7 @@ if(BUILD_TESTS)
     set(CODE_TEXT_TEST_SRC
         ${CMAKE_SOURCE_DIR}/tests/code_text.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/text.c
+        ${CMAKE_SOURCE_DIR}/src/fontmap.c
         ${CMAKE_SOURCE_DIR}/src/ext/history.c
     )
 
@@ -248,6 +330,7 @@ if(BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/tests/code_find.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/find.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/text.c
+        ${CMAKE_SOURCE_DIR}/src/fontmap.c
         ${CMAKE_SOURCE_DIR}/src/ext/history.c
     )
 
@@ -277,6 +360,7 @@ if(BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/tests/code_editor.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/code.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/minimap.c
+        ${CMAKE_SOURCE_DIR}/src/studio/editors/code/picker.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/text.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/find.c
         ${CMAKE_SOURCE_DIR}/src/studio/editors/code/vi.c
@@ -290,6 +374,18 @@ if(BUILD_TESTS)
     target_include_directories(code-editor-test PRIVATE ${CMAKE_BINARY_DIR})
     target_link_libraries(code-editor-test PRIVATE tic80core)
     tic80_add_test(code-editor-test)
+
+    # The character picker links with the text model alone: its grid, keys,
+    # pointer and insertion text are driven with no editor and no studio.
+    add_executable(picker-test
+        ${CMAKE_SOURCE_DIR}/tests/picker.c
+        ${CMAKE_SOURCE_DIR}/src/studio/editors/code/picker.c
+        ${CMAKE_SOURCE_DIR}/src/studio/editors/code/text.c
+        ${CMAKE_SOURCE_DIR}/src/ext/history.c
+    )
+
+    target_link_libraries(picker-test PRIVATE tic80core)
+    tic80_add_test(picker-test)
 
     # The map editor and its world view link without the studio: the two
     # editors, the animation, the keyboard, the mouse, the ui, the clipboard

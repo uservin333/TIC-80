@@ -22,6 +22,7 @@
 
 #include "api.h"
 #include "core.h"
+#include "fontmap.h"
 #include "tilesheet.h"
 
 #include <string.h>
@@ -50,8 +51,10 @@ static tic_tilesheet getTileSheetFromSegment(tic_mem* memory, u8 segment)
     switch(segment)
     {
         case 0:
-        case 1:
             src = (u8*)&memory->ram->font;
+            break;
+        case 1:
+            src = (u8*)&memory->ram->fontAlt;
             break;
         default:
             src = (u8*)&memory->ram->tiles.data;
@@ -761,6 +764,69 @@ static void drawMap(tic_core* core, const tic_map* src, s32 x, s32 y, s32 width,
         }
 }
 
+// A 1bpp glyph whose rows are whole bytes: row y is rows[y], and bit x of it is pixel x, the
+// pixel GLYPH(x, y) in drawChar() reads. The visible columns are the OR of the rows, so the
+// width needs no pixel scan, and only the visible pixels are written.
+static s32 drawChar1(tic_core* core, const u8* rows, s32 x, s32 y, s32 scale, bool fixed, const u8* mapping)
+{
+    enum
+    {
+        Size = TIC_SPRITESIZE
+    };
+
+    // which pixels draw: a set bit shows mapping[1], a clear bit mapping[0]
+    const bool on = mapping[1] != TRANSPARENT_COLOR, off = mapping[0] != TRANSPARENT_COLOR;
+    u8 visible[Size];
+    u8 columns = 0;
+
+    for(s32 r = 0; r < Size; r++)
+    {
+        visible[r] = (u8)((on ? rows[r] : 0) | (off ? ~rows[r] : 0));
+        columns |= visible[r];
+    }
+
+    s32 start = 0, end = Size;
+
+    // the same trimming as drawChar(): empty columns on the left, then on the right
+    if(!fixed)
+    {
+        while(start < Size && !(columns & (1 << start)))
+            start++;
+
+        while(end > start && !(columns & (1 << (end - 1))))
+            end--;
+    }
+
+    s32 width = end - start;
+
+    if(EARLY_CLIP(x, y, Size * scale, Size * scale)) return width;
+
+    if(scale == 1)
+    {
+        const s32 cl = core->state.clip.l, ct = core->state.clip.t, cr = core->state.clip.r, cb = core->state.clip.b;
+        u8* const screen = screenData(core);
+
+        for(s32 row = 0, ys = y; row < Size; row++, ys++)
+        {
+            if(ys < ct || ys >= cb || !visible[row])
+                continue;
+
+            for(s32 col = start, xs = x; col < end; col++, xs++)
+                if(visible[row] & (1 << col) && xs >= cl && xs < cr)
+                    tic_tool_poke4(screen, (u32)(ys * TIC80_WIDTH + xs), mapping[(rows[row] >> col) & 1]);
+        }
+    }
+    else
+    {
+        for(s32 row = 0, ys = y; row < Size; row++, ys += scale)
+            for(s32 col = start, xs = x; col < end; col++, xs += scale)
+                if(visible[row] & (1 << col))
+                    drawRect(core, xs, ys, scale, scale, mapping[(rows[row] >> col) & 1]);
+    }
+
+    return width;
+}
+
 static s32 drawChar(tic_core* core, tic_tileptr* font_char, s32 x, s32 y, s32 scale, bool fixed, u8* mapping)
 {
 
@@ -776,6 +842,9 @@ static s32 drawChar(tic_core* core, tic_tileptr* font_char, s32 x, s32 y, s32 sc
     u8 (*peek)(const void*, u32) = segment->peek;
     bool is4bpp = tileWidth == TIC_SPRITESIZE && segment->ptr_size == sizeof(tic_tile);
     bool is1bpp = tileWidth == TIC_SPRITESIZE && segment->ptr_size == 8;
+
+    if(is1bpp && (offset & 7) == 0)
+        return drawChar1(core, ptr + (offset >> 3), x, y, scale, fixed, mapping);
 
 #define GLYPH(X, Y) (is4bpp   ? tic_tool_peek4(ptr, offset + (u32)((X) + (Y) * tileWidth)) \
                      : is1bpp ? tic_tool_peek1(ptr, offset + (u32)((X) + (Y) * tileWidth)) \
@@ -830,13 +899,13 @@ static s32 drawChar(tic_core* core, tic_tileptr* font_char, s32 x, s32 y, s32 sc
 
 #undef GLYPH
 
-static s32 drawText(tic_core* core, tic_tilesheet* font_face, const char* text, s32 x, s32 y, s32 width, s32 height, bool fixed, u8* mapping, s32 scale, bool alt)
+static s32 drawText(tic_core* core, tic_tilesheet* font_face, const char* text, s32 x, s32 y, s32 width, s32 height, bool fixed, u8* mapping, s32 scale, s32 offset)
 {
     s32 pos = x;
     s32 MAX = x;
-    char sym = 0;
+    u8 sym = 0;
 
-    while((sym = *text++))
+    while((sym = (u8)*text++))
     {
         if(sym == '\n')
         {
@@ -848,10 +917,57 @@ static s32 drawText(tic_core* core, tic_tilesheet* font_face, const char* text, 
         }
         else
         {
-            tic_tileptr font_char = tic_tilesheet_gettile(font_face, alt * TIC_FONT_CHARS + sym, true);
+            tic_tileptr font_char = tic_tilesheet_gettile(font_face, offset + sym, true);
             s32 size = drawChar(core, &font_char, pos, y, scale, fixed, mapping);
             pos += ((!fixed && size) ? size + 1 : width) * scale;
         }
+    }
+
+    return pos > MAX ? pos - x : MAX - x;
+}
+
+// print's text is UTF-8: one collection cell a code point, controls handled,
+// an unknown character and an invalid sequence as '?'.
+static s32 drawTextUtf8(tic_core* core, tic_tilesheet* font_face, const char* text, s32 x, s32 y, s32 width, s32 height, bool fixed, u8* mapping, s32 scale)
+{
+    s32 pos = x;
+    s32 MAX = x;
+    const s32 size = (s32)strlen(text);
+
+    for(s32 i = 0; i < size;)
+    {
+        u32 codepoint = 0;
+        const s32 length = tic_font_utf8_next(text + i, size - i, &codepoint);
+        i += length;
+
+        if(codepoint == '\n')
+        {
+            if(pos > MAX)
+                MAX = pos;
+
+            pos = x;
+            y += height * scale;
+            continue;
+        }
+
+        if(codepoint == '\t')
+        {
+            pos += width * scale;
+            continue;
+        }
+
+        // The control cells hold collection glyphs; only LF and TAB advance.
+        if(codepoint < 0x20 || codepoint == 0x7F || codepoint == 0xFE0E || codepoint == 0xFE0F)
+            continue;
+
+        u8 cell = tic_font_slot(codepoint);
+
+        if(cell == TIC_FONT_SLOT_NONE)
+            cell = '?';
+
+        tic_tileptr font_char = tic_tilesheet_gettile(font_face, cell, true);
+        s32 glyph = drawChar(core, &font_char, pos, y, scale, fixed, mapping);
+        pos += ((!fixed && glyph) ? glyph + 1 : width) * scale;
     }
 
     return pos > MAX ? pos - x : MAX - x;
@@ -885,6 +1001,9 @@ void tic_api_rect(tic_mem* memory, s32 x, s32 y, s32 width, s32 height, u32 colo
 }
 
 static double ZBuffer[TIC80_WIDTH * TIC80_HEIGHT];
+// Set once ttri() with depth may have written to ZBuffer. While it is false, ZBuffer is all
+// zeros and cls() does not need to clear its 261 KB again.
+static bool ZBufferDirty = false;
 
 void tic_api_cls(tic_mem* tic, u8 color)
 {
@@ -898,7 +1017,12 @@ void tic_api_cls(tic_mem* tic, u8 color)
     if(MEMCMP(core->state.clip, EmptyClip))
     {
         memset(&vram->screen, (color & 0xf) | (color << TIC_PALETTE_BPP), sizeof(tic_screen));
-        ZEROMEM(ZBuffer);
+
+        if(ZBufferDirty)
+        {
+            ZEROMEM(ZBuffer);
+            ZBufferDirty = false;
+        }
     }
     else
     {
@@ -909,7 +1033,9 @@ void tic_api_cls(tic_mem* tic, u8 color)
             for(s32 y = core->state.clip.t; y < core->state.clip.b; ++y)
             {
                 drawHLine(core, x, y, width, color);
-                memset(&ZBuffer[y * TIC80_WIDTH + x], 0, sizeof(double) * (size_t)width);
+
+                if(ZBufferDirty)
+                    memset(&ZBuffer[y * TIC80_WIDTH + x], 0, sizeof(double) * (size_t)width);
             }
     }
 }
@@ -925,21 +1051,34 @@ s32 tic_api_font(tic_mem* memory, const char* text, s32 x, s32 y, u8* trans_colo
     while(segment >>= 1)
         flipmask <<= 1;
 
-    tic_tilesheet font_face = getTileSheetFromSegment(memory, memory->ram->vram.blit.segment ^ flipmask);
-    return drawText((tic_core*)memory, &font_face, text, x, y, w, h, fixed, mapping, scale, alt);
+    u8 page = memory->ram->vram.blit.segment ^ flipmask;
+    s32 offset = alt ? TIC_BANK_SPRITES / 2 : 0;
+    tic_tilesheet font_face;
+
+    // A poked segment 0 or 1 keeps the old aliased-block target: alt picks the
+    // face and the byte indexes the page.
+    if(page <= 1)
+    {
+        font_face = getTileSheetFromSegment(memory, alt ? 1 : 0);
+        offset = 0;
+    }
+    else
+        font_face = getTileSheetFromSegment(memory, page);
+
+    return drawText((tic_core*)memory, &font_face, text, x, y, w, h, fixed, mapping, scale, offset);
 }
 
 s32 tic_api_print(tic_mem* memory, const char* text, s32 x, s32 y, u8 color, bool fixed, s32 scale, bool alt)
 {
     u8 mapping[] = {255, color};
-    tic_tilesheet font_face = getTileSheetFromSegment(memory, 1);
+    tic_tilesheet font_face = getTileSheetFromSegment(memory, alt ? 1 : 0);
 
-    const tic_font_data* font = alt ? &memory->ram->font.alt : &memory->ram->font.regular;
+    const tic_font_data* font = alt ? &memory->ram->fontAlt : &memory->ram->font;
     s32 width = font->width;
 
     // Compatibility : print uses reduced width for non-fixed space
     if(!fixed) width -= 2;
-    return drawText((tic_core*)memory, &font_face, text, x, y, width, font->height, fixed, mapping, scale, alt);
+    return drawTextUtf8((tic_core*)memory, &font_face, text, x, y, width, font->height, fixed, mapping, scale);
 }
 
 void tic_api_spr(tic_mem* memory, s32 index, s32 x, s32 y, s32 w, s32 h, u8* trans_colors, u8 trans_count, s32 scale, tic_flip flip, tic_rotate rotate)
@@ -1097,6 +1236,50 @@ static DRAW_ALWAYS_INLINE void drawSuperEllipseCapsule(tic_mem* memory, s32 x0, 
     x1 -= radius;
     y0 += radius;
     y1 -= radius;
+
+    // Round corners (exponent 2, the default) are exact integer arithmetic in the float code
+    // below: powf(n, 2) is exact for |n| <= 4096, and for radius <= 2895 every sum stays
+    // under 2^24. The same steps with integers give identical pixels without 4 powf() calls
+    // per step.
+    if(exponent == 2.0f && radius <= 2895)
+    {
+        const s64 rn2 = (s64)radius * radius;
+
+        while(x <= y)
+        {
+            pix(memory, x0 - x, y0 - y, color);
+            pix(memory, x0 - x, y1 + y, color);
+            pix(memory, x1 + x, y0 - y, color);
+            pix(memory, x1 + x, y1 + y, color);
+
+            if(x != y)
+            {
+                pix(memory, x0 - y, y0 - x, color);
+                pix(memory, x0 - y, y1 + x, color);
+                pix(memory, x1 + y, y0 - x, color);
+                pix(memory, x1 + y, y1 + x, color);
+            }
+
+            s64 xp0 = (s64)x * x, xp1 = (s64)(x + 1) * (x + 1);
+            s64 yp0 = (s64)y * y, yp1 = (s64)(y - 1) * (y - 1);
+
+            s64 eh = llabs(xp1 + yp0 - rn2);
+            s64 ed = llabs(xp1 + yp1 - rn2);
+            s64 ev = llabs(xp0 + yp1 - rn2);
+
+            if(eh <= ed && eh <= ev && x < y - 1)
+                x++;
+            else if(ev <= ed && x < y - 1)
+                y--;
+            else
+            {
+                x++;
+                y--;
+            }
+        }
+
+        return;
+    }
 
     while(x <= y)
     {
@@ -1339,30 +1522,41 @@ static inline float initLine(float* x0, float* x1, float* y0, float* y1)
     return t;
 }
 
-static inline void setLinePixel(tic_core* core, s32 x, s32 y, u8 c1, u8 c2, u16 pattern)
-{
-    if(pattern)
-        setPixelFill(core, x, y, c1, c2, pattern);
-    else
-        setPixel(core, x, y, c1);
-}
-
 static void drawLine(tic_mem* tic, float x0, float y0, float x1, float y1, u8 c1, u8 c2, u16 pattern)
 {
     tic_core* core = (tic_core*)tic;
+
+    // The clip test and colour choice of setPixel()/setPixelFill(), with the clip rectangle and
+    // the screen pointer in locals: a pixel write through u8* may alias anything, so those
+    // helpers reload them for every pixel. c1 is a palette index, never transparent.
+    const s32 cl = core->state.clip.l, ct = core->state.clip.t, cr = core->state.clip.r, cb = core->state.clip.b;
+    u8* const screen = screenData(core);
+
+#define LINE_PIXEL(X, Y)                                                                  \
+    do                                                                                    \
+    {                                                                                     \
+        s32 px_ = (X), py_ = (Y);                                                         \
+        if(px_ >= cl && py_ >= ct && px_ < cr && py_ < cb)                                \
+        {                                                                                 \
+            u8 c_ = pattern && !((pattern >> ((py_ & 3) * 4 + (px_ & 3))) & 1) ? c2 : c1; \
+            if(c_ != TRANSPARENT_COLOR)                                                   \
+                tic_tool_poke4(screen, (u32)(py_ * TIC80_WIDTH + px_), c_);               \
+        }                                                                                 \
+    } while(0)
 
     // the counter steps by one and the fraction it starts at is the line's own:
     // an integer counter would draw a different last pixel
     if(fabs(x0 - x1) < fabs(y0 - y1))
         // NOLINTNEXTLINE(clang-analyzer-security.FloatLoopCounter): a raster counter, exact at one a step
         for(float t = initLine(&x0, &x1, &y0, &y1); y0 < y1; y0++, x0 += t)
-            setLinePixel(core, (s32)(x0), (s32)y0, c1, c2, pattern);
+            LINE_PIXEL((s32)(x0), (s32)y0);
     else
         // NOLINTNEXTLINE(clang-analyzer-security.FloatLoopCounter): a raster counter, exact at one a step
         for(float t = initLine(&y0, &y1, &x0, &x1); x0 < x1; x0++, y0 += t)
-            setLinePixel(core, (s32)(x0), (s32)y0, c1, c2, pattern);
+            LINE_PIXEL((s32)(x0), (s32)y0);
 
-    setLinePixel(core, (s32)(x1), (s32)y1, c1, c2, pattern);
+    LINE_PIXEL((s32)(x1), (s32)y1);
+#undef LINE_PIXEL
 }
 
 // Queue frame for floodFill.
@@ -1558,6 +1752,27 @@ static inline double edgeFn(const Vec2* a, const Vec2* b, const Vec2* c)
     return (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
 }
 
+// Exactly (s32)floor(v), including values outside the s32 range. ARMv7 has no
+// rounding instruction, so floor() is a libm call there, and the texture
+// loops below make two of them per pixel.
+static inline s32 floorToInt(double v)
+{
+    s32 i = (s32)v;
+    if(v < (double)i && i != INT32_MIN) --i;
+    return i;
+}
+
+// Exactly (s32)ceil(v). Inside the s32 range ceil() is the truncation, or the truncation + 1 when
+// v is above it; outside it (and for NaN) the conversion differs between CPUs, so ceil() decides.
+static inline s32 ceilToInt(double v)
+{
+    if(!(v > -2147483648.0 && v < 2147483647.0))
+        return (s32)ceil(v);
+
+    s32 i = (s32)v;
+    return v > (double)i ? i + 1 : i;
+}
+
 // Forced into the per-texture wrappers so their literal shaders inline.
 static DRAW_ALWAYS_INLINE void drawTriBody(tic_mem* tic, const Vec2* v0, const Vec2* v1, const Vec2* v2, PixelShader shader, void* data)
 {
@@ -1566,7 +1781,7 @@ static DRAW_ALWAYS_INLINE void drawTriBody(tic_mem* tic, const Vec2* v0, const V
     tic_core* core = (tic_core*)tic;
     const struct ClipRect* clip = &core->state.clip;
 
-    tic_point min = {(s32)(floor(MIN3(a.v[0]->x, a.v[1]->x, a.v[2]->x))), (s32)(floor(MIN3(a.v[0]->y, a.v[1]->y, a.v[2]->y)))};
+    tic_point min = {floorToInt(MIN3(a.v[0]->x, a.v[1]->x, a.v[2]->x)), floorToInt(MIN3(a.v[0]->y, a.v[1]->y, a.v[2]->y))};
     tic_point max = {(s32)(ceil(MAX3(a.v[0]->x, a.v[1]->x, a.v[2]->x))), (s32)(ceil(MAX3(a.v[0]->y, a.v[1]->y, a.v[2]->y)))};
 
     min.x = MAX(min.x, clip->l);
@@ -1577,7 +1792,7 @@ static DRAW_ALWAYS_INLINE void drawTriBody(tic_mem* tic, const Vec2* v0, const V
     if(min.x >= max.x || min.y >= max.y) return;
 
     double area = edgeFn(a.v[0], a.v[1], a.v[2]);
-    if((s32)floor(area) == 0) return;
+    if(floorToInt(area) == 0) return;
     if(area < 0.0)
     {
         SWAP(a.v[1], a.v[2], const Vec2*);
@@ -1654,7 +1869,7 @@ static void drawTriSpans(tic_mem* tic, const Vec2* v[3], u8 c1, u8 c2, u16 patte
 
     double area = (v[1]->x - v[0]->x) * (v[2]->y - v[0]->y) - (v[1]->y - v[0]->y) * (v[2]->x - v[0]->x);
 
-    if((s32)floor(area) == 0)
+    if(floorToInt(area) == 0)
         return;
 
     double miny = v[0]->y, maxy = v[0]->y;
@@ -1665,7 +1880,7 @@ static void drawTriSpans(tic_mem* tic, const Vec2* v[3], u8 c1, u8 c2, u16 patte
         if(v[i]->y > maxy) maxy = v[i]->y;
     }
 
-    s32 top = (s32)floor(miny);
+    s32 top = floorToInt(miny);
     s32 bottom = (s32)ceil(maxy);
 
     if(top < clip->t) top = clip->t;
@@ -1713,7 +1928,7 @@ static void drawTriSpans(tic_mem* tic, const Vec2* v[3], u8 c1, u8 c2, u16 patte
             continue;
 
         s32 left = (s32)ceil(lo - center);
-        s32 right = (s32)floor(hi - center) + 1;
+        s32 right = floorToInt(hi - center) + 1;
 
         if(left < clip->l) left = clip->l;
         if(right > clip->r) right = clip->r;
@@ -1789,8 +2004,25 @@ typedef struct
     const tic_vram* vram;
     bool depth;
     bool tile4;
+    bool sheet4; // a normal one-page 4bpp sprite sheet
     u32 bankOrig;
 } TexData;
+
+// tic_tilesheet_getpix(sheet, x, y) for a one-page 4bpp sheet (data->sheet4), x in 0..127, y >= 0
+static inline u8 sheetPix4(const TexData* data, s32 x, s32 y)
+{
+    u32 tile = ((((y >> 7) + data->bankOrig) & 1) << 8) + (((y & 127) >> 3) << 4) + ((x & 127) >> 3);
+
+    return tic_tool_peek4(data->sheet.ptr, tile * 64 + ((u32)x & 7) + ((u32)y & 7) * 8);
+}
+
+// The pixel (px, py) of map tile idx for a 4bpp sheet (data->tile4)
+static inline u8 mapTilePix4(const TexData* data, u8 idx, s32 px, s32 py)
+{
+    u32 tile = data->bankOrig * 256 + idx;
+
+    return tic_tool_peek4(data->sheet.ptr, tile * 64 + (u32)px + (u32)py * 8);
+}
 
 static inline bool shaderStart(const ShaderAttr* a, Vec3* vars, s32 pixel)
 {
@@ -1862,10 +2094,14 @@ static tic_color triTexMapShader(const ShaderAttr* a, s32 pixel)
         HMask = TIC_SPRITESIZE - 1
     };
 
-    s32 iu = mapWrap((s32)(floor(vars.x)), MapWidth);
-    s32 iv = mapWrap((s32)(floor(vars.y)), MapHeight);
+    s32 iu = mapWrap(floorToInt(vars.x), MapWidth);
+    s32 iv = mapWrap(floorToInt(vars.y), MapHeight);
 
     u8 idx = data->map[(iv >> 3) * TIC_MAP_WIDTH + (iu >> 3)];
+
+    if(data->tile4)
+        return shaderEnd(a, &vars, pixel, data->mapping[mapTilePix4(data, idx, iu & WMask, iv & HMask)]);
+
     tic_tileptr tile = tic_tilesheet_gettile(&data->sheet, idx, true);
 
     return shaderEnd(a, &vars, pixel, data->mapping[tic_tilesheet_gettilepix(&tile, iu & WMask, iv & HMask)]);
@@ -1884,7 +2120,10 @@ static tic_color triTexTileShader(const ShaderAttr* a, s32 pixel)
         HMask = TIC_SPRITESHEET_SIZE * TIC_SPRITE_BANKS - 1
     };
 
-    return shaderEnd(a, &vars, pixel, data->mapping[tic_tilesheet_getpix(&data->sheet, (s32)floor(vars.x) & (TIC_SPRITESHEET_SIZE * data->sheet.segment->nb_pages - 1), (s32)floor(vars.y) & HMask)]);
+    s32 tx = floorToInt(vars.x) & (TIC_SPRITESHEET_SIZE * data->sheet.segment->nb_pages - 1);
+    s32 ty = floorToInt(vars.y) & HMask;
+
+    return shaderEnd(a, &vars, pixel, data->mapping[data->sheet4 ? sheetPix4(data, tx, ty) : tic_tilesheet_getpix(&data->sheet, tx, ty)]);
 }
 
 static tic_color triTexVbankShader(const ShaderAttr* a, s32 pixel)
@@ -1895,8 +2134,8 @@ static tic_color triTexVbankShader(const ShaderAttr* a, s32 pixel)
     if(!shaderStart(a, &vars, pixel))
         return TRANSPARENT_COLOR;
 
-    s32 iu = mapWrap((s32)(floor(vars.x)), TIC80_WIDTH);
-    s32 iv = mapWrap((s32)(floor(vars.y)), TIC80_HEIGHT);
+    s32 iu = mapWrap(floorToInt(vars.x), TIC80_WIDTH);
+    s32 iv = mapWrap(floorToInt(vars.y), TIC80_HEIGHT);
 
     return shaderEnd(a, &vars, pixel, data->mapping[tic_tool_peek4(data->vram->data, iv * TIC80_WIDTH + iu)]);
 }
@@ -1922,8 +2161,8 @@ static tic_color triTexTileShaderFlat(const ShaderAttr* a, s32 pixel)
     Vec3 vars;
     shaderUV(a, &vars);
 
-    s32 u = (s32)floor(vars.x);
-    s32 v = (s32)floor(vars.y);
+    s32 u = floorToInt(vars.x);
+    s32 v = floorToInt(vars.y);
 
     return data->mapping[tic_tilesheet_getpix(&data->sheet, u & (TIC_SPRITESHEET_SIZE * data->sheet.segment->nb_pages - 1), v & (TIC_SPRITESHEET_SIZE * TIC_SPRITE_BANKS - 1))];
 }
@@ -1958,8 +2197,8 @@ static tic_color triTexMapShaderFlat(const ShaderAttr* a, s32 pixel)
         HMask = TIC_SPRITESIZE - 1
     };
 
-    s32 iu = mapWrap((s32)(floor(vars.x)), MapWidth);
-    s32 iv = mapWrap((s32)(floor(vars.y)), MapHeight);
+    s32 iu = mapWrap(floorToInt(vars.x), MapWidth);
+    s32 iv = mapWrap(floorToInt(vars.y), MapHeight);
 
     u8 idx = data->map[(iv >> 3) * TIC_MAP_WIDTH + (iu >> 3)];
 
@@ -1981,8 +2220,8 @@ static tic_color triTexVbankShaderFlat(const ShaderAttr* a, s32 pixel)
     Vec3 vars;
     shaderUV(a, &vars);
 
-    s32 iu = mapWrap((s32)(floor(vars.x)), TIC80_WIDTH);
-    s32 iv = mapWrap((s32)(floor(vars.y)), TIC80_HEIGHT);
+    s32 iu = mapWrap(floorToInt(vars.x), TIC80_WIDTH);
+    s32 iv = mapWrap(floorToInt(vars.y), TIC80_HEIGHT);
 
     return data->mapping[tic_tool_peek4(data->vram->data, iv * TIC80_WIDTH + iu)];
 }
@@ -1996,6 +2235,237 @@ static DRAW_NOINLINE void drawTtriMapFlat(tic_mem* tic, const TexVert* t, TexDat
 static DRAW_NOINLINE void drawTtriVbankFlat(tic_mem* tic, const TexVert* t, TexData* data)
 {
     drawTriBody(tic, (const Vec2*)&t[0], (const Vec2*)&t[1], (const Vec2*)&t[2], triTexVbankShaderFlat, data);
+}
+
+// The depth path too: drawTri() is shared by all of them, so it calls its
+// shader through a pointer for every pixel.
+static DRAW_NOINLINE void drawTtriTileDepth(tic_mem* tic, const TexVert* t, TexData* data)
+{
+    drawTriBody(tic, (const Vec2*)&t[0], (const Vec2*)&t[1], (const Vec2*)&t[2], triTexTileShader, data);
+}
+
+static DRAW_NOINLINE void drawTtriMapDepth(tic_mem* tic, const TexVert* t, TexData* data)
+{
+    drawTriBody(tic, (const Vec2*)&t[0], (const Vec2*)&t[1], (const Vec2*)&t[2], triTexMapShader, data);
+}
+
+static DRAW_NOINLINE void drawTtriVbankDepth(tic_mem* tic, const TexVert* t, TexData* data)
+{
+    drawTriBody(tic, (const Vec2*)&t[0], (const Vec2*)&t[1], (const Vec2*)&t[2], triTexVbankShader, data);
+}
+
+// Kept out of tic_api_ttri, so the flat span fill inlined there compiles as before.
+static DRAW_NOINLINE void drawTtriDepth(tic_mem* tic, const TexVert* t, TexData* data, u32 src)
+{
+    const tic_blit_segment* seg = data->sheet.segment;
+
+    data->sheet4 = seg->peek == tic_tool_peek4 && seg->ptr_size == sizeof(tic_tile) &&
+                   seg->tile_width == TIC_SPRITESIZE && seg->nb_pages == 1 && seg->page_orig == 0;
+
+    switch(src)
+    {
+        case tic_tiles_texture: drawTtriTileDepth(tic, t, data); break;
+        case tic_map_texture: drawTtriMapDepth(tic, t, data); break;
+        case tic_vbank_texture: drawTtriVbankDepth(tic, t, data); break;
+        default: break;
+    }
+}
+
+// The span fill's texels. Each returns the palette index of the texel at the
+// floored texture coordinates (iu, iv), exactly as the reference loops pick it.
+
+// A one-page 4bpp sheet (iu in 0..127, iv in 0..255): the nibble that
+// tic_tilesheet_getpix() reads, assembled from the bit fields of iu and iv.
+static DRAW_ALWAYS_INLINE u8 spanTexelSheet4(const u8* sheet, u32 bank, s32 iu, s32 iv)
+{
+    u32 x = (u32)iu & 127, y = (u32)iv & 255;
+    u32 nibble = (((y & 0xf8) << 7) | ((y & 7) << 3) | ((x & 0x78) << 3) | (x & 7)) ^ bank;
+
+    return tic_tool_peek4(sheet, nibble);
+}
+
+// A two-page 2bpp sheet, with the reference loop's arithmetic.
+static DRAW_ALWAYS_INLINE u8 spanTexelSheet2(const u8* sheet, u32 bankOrig, u32 pageOrig, s32 iu, s32 iv)
+{
+    iu &= TIC_SPRITESHEET_SIZE * 2 - 1;
+    iv &= TIC_SPRITESHEET_SIZE * TIC_SPRITE_BANKS - 1;
+
+    u32 tile = ((((iv >> 7) + bankOrig) & 1) << 8) + (((iv & 127) >> 3) << 4) + (((((iu >> 7) + (s32)pageOrig) & 1)) << 3) + ((iu & 127) >> 4);
+
+    return tic_tool_peek2(sheet, tile * 128 + ((u32)iu & 15) + ((u32)iv & 7) * 16);
+}
+
+// A four-page 1bpp sheet, with the reference loop's arithmetic.
+static DRAW_ALWAYS_INLINE u8 spanTexelSheet1(const u8* sheet, u32 bankOrig, u32 pageOrig, s32 iu, s32 iv)
+{
+    iu &= TIC_SPRITESHEET_SIZE * 4 - 1;
+    iv &= TIC_SPRITESHEET_SIZE * TIC_SPRITE_BANKS - 1;
+
+    u32 tile = ((((iv >> 7) + bankOrig) & 1) << 8) + (((iv & 127) >> 3) << 4) + (((((iu >> 7) + (s32)pageOrig) & 3)) << 2) + ((iu & 127) >> 5);
+
+    return tic_tool_peek1(sheet, tile * 256 + ((u32)iu & 31) + ((u32)iv & 7) * 32);
+}
+
+static DRAW_ALWAYS_INLINE u8 spanTexelMap4(const u8* sheet, const u8* map, u32 bankOrig, s32 iu, s32 iv)
+{
+    enum
+    {
+        MapWidth = TIC_MAP_WIDTH * TIC_SPRITESIZE,
+        MapHeight = TIC_MAP_HEIGHT * TIC_SPRITESIZE
+    };
+
+    iu = mapWrap(iu, MapWidth);
+    iv = mapWrap(iv, MapHeight);
+
+    u32 tile = bankOrig * 256 + map[(iv >> 3) * TIC_MAP_WIDTH + (iu >> 3)];
+
+    return tic_tool_peek4(sheet, tile * 64 + ((u32)iu & 7) + ((u32)iv & 7) * 8);
+}
+
+static DRAW_ALWAYS_INLINE u8 spanTexelVbank(const u8* vram, s32 iu, s32 iv)
+{
+    iu = mapWrap(iu, TIC80_WIDTH);
+    iv = mapWrap(iv, TIC80_HEIGHT);
+
+    return tic_tool_peek4(vram, (u32)(iv * TIC80_WIDTH + iu));
+}
+
+// What a span reads from: one kind per texture source and sheet format.
+typedef enum
+{
+    SpanSheet4, // a one-page 4bpp sprite sheet
+    SpanSheet2, // a two-page 2bpp sprite sheet
+    SpanSheet1, // a four-page 1bpp sprite sheet
+    SpanSheet,  // any other sprite sheet, through tic_tilesheet_getpix()
+    SpanMap,    // the map, on a 4bpp sheet
+    SpanVbank,
+} SpanKind;
+
+typedef struct
+{
+    SpanKind kind;
+    const u8* mapping; // in locals: a pixel write through u8* could alias them otherwise
+    const u8* sheet;
+    const u8* map;
+    const u8* vram;
+    const tic_tilesheet* tilesheet; // SpanSheet
+    s32 maskU;                      // SpanSheet
+    u32 bank;                       // SpanSheet4: the bank bit of the nibble index; the others: the bank
+    u32 page;
+} SpanTexture;
+
+// Forced: each row loop below passes a constant kind, and only inlined is the switch gone.
+static DRAW_ALWAYS_INLINE u8 spanTexel(const SpanTexture* tex, const SpanKind kind, s32 iu, s32 iv)
+{
+    switch(kind)
+    {
+        case SpanSheet4: return spanTexelSheet4(tex->sheet, tex->bank, iu, iv);
+        case SpanSheet2: return spanTexelSheet2(tex->sheet, tex->bank, tex->page, iu, iv);
+        case SpanSheet1: return spanTexelSheet1(tex->sheet, tex->bank, tex->page, iu, iv);
+        case SpanSheet: return tic_tilesheet_getpix(tex->tilesheet, iu & tex->maskU, iv & (TIC_SPRITESHEET_SIZE * TIC_SPRITE_BANKS - 1));
+        case SpanMap: return spanTexelMap4(tex->sheet, tex->map, tex->bank, iu, iv);
+        default: return spanTexelVbank(tex->vram, iu, iv);
+    }
+}
+
+// True when u + k * du, stepped as the span steps it, stays >= 0 for all k < count, so
+// floor() is the truncation. The values are monotonic along the span, so the ends decide;
+// the margin covers the rounding of the stepping and of this estimate.
+static inline bool spanNonNegative(double u, double du, s32 count)
+{
+    double end = u + du * (double)(count - 1);
+
+    return (du >= 0.0 ? u >= 0.0 : end >= 1e-4) && u < 1e9 && end < 1e9;
+}
+
+// One row of the flat textured triangle. u and v step exactly as before, so every texel is
+// the same. trunc: floor() is the truncation (spanNonNegative). opaque: no palette entry is
+// transparent, so the pixels are written two to a byte.
+static DRAW_ALWAYS_INLINE void drawTtriSpan(u8* screen, s32 pixel, s32 count, double u, double v, double du, double dv,
+                                            const SpanTexture* tex, const SpanKind kind, const bool trunc, const bool opaque)
+{
+    // A local copy: its fields stay in registers. Read through tex, they would be reloaded for
+    // every pixel, as a pixel write through u8* may alias them.
+    const SpanTexture t = *tex;
+    const u8* mapping = t.mapping;
+
+#define SPAN_TEXEL(U, V) mapping[spanTexel(&t, kind, trunc ? (s32)(U) : floorToInt(U), trunc ? (s32)(V) : floorToInt(V))]
+
+    if(opaque)
+    {
+        if(count > 0 && (pixel & 1))
+        {
+            tic_tool_poke4(screen, (u32)pixel, SPAN_TEXEL(u, v));
+            pixel++, count--, u += du, v += dv;
+        }
+
+        for(; count >= 2; count -= 2, pixel += 2)
+        {
+            u8 c0 = SPAN_TEXEL(u, v);
+            u += du, v += dv;
+            u8 c1 = SPAN_TEXEL(u, v);
+            u += du, v += dv;
+            screen[pixel >> 1] = (u8)(c0 | (c1 << 4));
+        }
+
+        if(count > 0)
+            tic_tool_poke4(screen, (u32)pixel, SPAN_TEXEL(u, v));
+    }
+    else
+    {
+        for(; count > 0; count--, pixel++, u += du, v += dv)
+        {
+            u8 color = SPAN_TEXEL(u, v);
+
+            if(color != TRANSPARENT_COLOR)
+                tic_tool_poke4(screen, (u32)pixel, color);
+        }
+    }
+
+#undef SPAN_TEXEL
+}
+
+// The row loops, one function per texture kind: one copy per write mode and, for the
+// common kinds, per floor variant. Kept apart so each stays small enough for the compiler
+// to inline the texel reads (in one big function GCC 8 stops inlining them).
+#define SPAN_ROW(KIND, TRUNC) \
+    (opaque ? drawTtriSpan(screen, pixel, count, u, v, du, dv, tex, KIND, TRUNC, true) : drawTtriSpan(screen, pixel, count, u, v, du, dv, tex, KIND, TRUNC, false))
+#define SPAN_KIND_TRUNC(NAME, KIND)                                                                                                                 \
+    static DRAW_NOINLINE void NAME(u8* screen, s32 pixel, s32 count, double u, double v, double du, double dv, const SpanTexture* tex, bool opaque) \
+    {                                                                                                                                               \
+        if(spanNonNegative(u, du, count) && spanNonNegative(v, dv, count))                                                                          \
+            SPAN_ROW(KIND, true);                                                                                                                   \
+        else                                                                                                                                        \
+            SPAN_ROW(KIND, false);                                                                                                                  \
+    }
+#define SPAN_KIND(NAME, KIND)                                                                                                                       \
+    static DRAW_NOINLINE void NAME(u8* screen, s32 pixel, s32 count, double u, double v, double du, double dv, const SpanTexture* tex, bool opaque) \
+    {                                                                                                                                               \
+        SPAN_ROW(KIND, false);                                                                                                                      \
+    }
+
+SPAN_KIND_TRUNC(drawTtriSpanSheet4, SpanSheet4)
+SPAN_KIND_TRUNC(drawTtriSpanMap, SpanMap)
+SPAN_KIND_TRUNC(drawTtriSpanVbank, SpanVbank)
+SPAN_KIND(drawTtriSpanSheet2, SpanSheet2)
+SPAN_KIND(drawTtriSpanSheet1, SpanSheet1)
+SPAN_KIND(drawTtriSpanSheet, SpanSheet)
+
+#undef SPAN_KIND
+#undef SPAN_KIND_TRUNC
+#undef SPAN_ROW
+
+static void drawTtriSpanAny(u8* screen, s32 pixel, s32 count, double u, double v, double du, double dv, const SpanTexture* tex, bool opaque)
+{
+    switch(tex->kind)
+    {
+        case SpanSheet4: drawTtriSpanSheet4(screen, pixel, count, u, v, du, dv, tex, opaque); break;
+        case SpanMap: drawTtriSpanMap(screen, pixel, count, u, v, du, dv, tex, opaque); break;
+        case SpanVbank: drawTtriSpanVbank(screen, pixel, count, u, v, du, dv, tex, opaque); break;
+        case SpanSheet2: drawTtriSpanSheet2(screen, pixel, count, u, v, du, dv, tex, opaque); break;
+        case SpanSheet1: drawTtriSpanSheet1(screen, pixel, count, u, v, du, dv, tex, opaque); break;
+        default: drawTtriSpanSheet(screen, pixel, count, u, v, du, dv, tex, opaque); break;
+    }
 }
 
 // The scanline span fill for the flat textured triangle: one inside
@@ -2013,7 +2483,7 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
 
     double area = (v[1]->_.x - v[0]->_.x) * (v[2]->_.y - v[0]->_.y) - (v[1]->_.y - v[0]->_.y) * (v[2]->_.x - v[0]->_.x);
 
-    if((s32)floor(area) == 0)
+    if(floorToInt(area) == 0)
         return false;
 
     if(area < 0.0)
@@ -2030,13 +2500,7 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
     if(src == tic_map_texture && !data->tile4)
         return false;
 
-    s32 maskU = 0, maskV = 0;
-
-    if(src == tic_tiles_texture)
-    {
-        maskU = (s32)(TIC_SPRITESHEET_SIZE * data->sheet.segment->nb_pages - 1);
-        maskV = TIC_SPRITESHEET_SIZE * TIC_SPRITE_BANKS - 1;
-    }
+    const s32 maskU = (s32)(TIC_SPRITESHEET_SIZE * data->sheet.segment->nb_pages - 1);
 
     double miny = v[0]->_.y, maxy = v[0]->_.y;
 
@@ -2046,8 +2510,8 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
         if(v[i]->_.y > maxy) maxy = v[i]->_.y;
     }
 
-    s32 top = (s32)floor(miny);
-    s32 bottom = (s32)ceil(maxy);
+    s32 top = floorToInt(miny);
+    s32 bottom = ceilToInt(maxy);
 
     if(top < clip->t) top = clip->t;
     if(bottom > clip->b) bottom = clip->b;
@@ -2057,6 +2521,52 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
 
     const double center = 0.5 - FLT_EPSILON;
     u8* screen = screenData(core);
+
+    // The UV step along a row is the same for every row: computed once, with the same
+    // expressions the rows used, so the values are identical.
+    double dw[3];
+
+    for(s32 i = 0; i < 3; i++)
+    {
+        const Vec2* a = &v[(i + 1) % 3]->_;
+        const Vec2* b = &v[(i + 2) % 3]->_;
+
+        dw[i] = (a->y - b->y) / area;
+    }
+
+    const double du = dw[0] * v[0]->d.x + dw[1] * v[1]->d.x + dw[2] * v[2]->d.x;
+    const double dv = dw[0] * v[0]->d.y + dw[1] * v[1]->d.y + dw[2] * v[2]->d.y;
+
+    const tic_blit_segment* seg = data->sheet.segment;
+    SpanTexture tex = {
+        .mapping = data->mapping,
+        .sheet = data->sheet.ptr,
+        .map = data->map,
+        .vram = data->vram->data,
+        .tilesheet = &data->sheet,
+        .maskU = maskU,
+        .bank = seg->bank_orig,
+        .page = seg->page_orig,
+    };
+
+    if(src == tic_map_texture)
+        tex.kind = SpanMap, tex.bank = data->bankOrig;
+    else if(src == tic_vbank_texture)
+        tex.kind = SpanVbank;
+    else if(seg->peek == tic_tool_peek4 && seg->tile_width == TIC_SPRITESIZE && seg->nb_pages == 1 && seg->page_orig == 0)
+        tex.kind = SpanSheet4, tex.bank = (seg->bank_orig & 1) << 14;
+    else if(seg->peek == tic_tool_peek2 && seg->tile_width == TIC_SPRITESIZE * 2 && seg->nb_pages == 2)
+        tex.kind = SpanSheet2;
+    else if(seg->peek == tic_tool_peek1 && seg->tile_width == TIC_SPRITESIZE * 4 && seg->nb_pages == 4)
+        tex.kind = SpanSheet1;
+    else
+        tex.kind = SpanSheet;
+
+    bool opaque = true;
+
+    for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+        if(data->mapping[i] == TRANSPARENT_COLOR)
+            opaque = false;
 
     for(s32 y = top; y < bottom; y++)
     {
@@ -2094,8 +2604,8 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
         if(!hit)
             continue;
 
-        s32 left = (s32)ceil(lo - center);
-        s32 right = (s32)floor(hi - center) + 1;
+        s32 left = ceilToInt(lo - center);
+        s32 right = floorToInt(hi - center) + 1;
 
         if(left < clip->l) left = clip->l;
         if(right > clip->r) right = clip->r;
@@ -2104,7 +2614,7 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
             continue;
 
         double px = left + center;
-        double w[3], dw[3];
+        double w[3];
 
         for(s32 i = 0; i < 3; i++)
         {
@@ -2112,122 +2622,12 @@ static bool drawTtriSpans(tic_mem* tic, const TexVert t[3], TexData* data, u32 s
             const Vec2* b = &v[(i + 2) % 3]->_;
 
             w[i] = ((b->x - a->x) * (yc - a->y) - (b->y - a->y) * (px - a->x)) / area;
-            dw[i] = (a->y - b->y) / area;
         }
 
         double u = w[0] * v[0]->d.x + w[1] * v[1]->d.x + w[2] * v[2]->d.x;
         double vv = w[0] * v[0]->d.y + w[1] * v[1]->d.y + w[2] * v[2]->d.y;
-        double du = dw[0] * v[0]->d.x + dw[1] * v[1]->d.x + dw[2] * v[2]->d.x;
-        double dv = dw[0] * v[0]->d.y + dw[1] * v[1]->d.y + dw[2] * v[2]->d.y;
 
-        enum
-        {
-            MapWidth = TIC_MAP_WIDTH * TIC_SPRITESIZE,
-            MapHeight = TIC_MAP_HEIGHT * TIC_SPRITESIZE
-        };
-
-        switch(src)
-        {
-            case tic_tiles_texture:
-                if(data->sheet.segment->peek == tic_tool_peek4 && data->sheet.segment->tile_width == TIC_SPRITESIZE &&
-                   data->sheet.segment->nb_pages == 1 && data->sheet.segment->page_orig == 0)
-                {
-                    u32 bankOrig = data->sheet.segment->bank_orig;
-
-                    for(s32 x = left, pixel = y * TIC80_WIDTH + left; x < right; x++, pixel++, u += du, vv += dv)
-                    {
-                        s32 iu = (s32)floor(u) & maskU;
-                        s32 iv = (s32)floor(vv) & maskV;
-                        u32 tile = ((((iv >> 7) + bankOrig) & 1) << 8) + (((iv & 127) >> 3) << 4) + ((iu & 127) >> 3);
-                        u32 pix = ((u32)iu & 7) + ((u32)iv & 7) * 8;
-                        u8 color = data->mapping[tic_tool_peek4(data->sheet.ptr, tile * 64 + pix)];
-
-                        if(color != TRANSPARENT_COLOR)
-                            tic_tool_poke4(screen, (u32)pixel, color);
-                    }
-                }
-                else if(data->sheet.segment->peek == tic_tool_peek2 && data->sheet.segment->tile_width == TIC_SPRITESIZE * 2 &&
-                        data->sheet.segment->nb_pages == 2)
-                {
-                    u32 bankOrig = data->sheet.segment->bank_orig;
-                    u32 pageOrig = data->sheet.segment->page_orig;
-
-                    for(s32 x = left, pixel = y * TIC80_WIDTH + left; x < right; x++, pixel++, u += du, vv += dv)
-                    {
-                        s32 iu = (s32)floor(u) & maskU;
-                        s32 iv = (s32)floor(vv) & maskV;
-                        u32 tile = ((((iv >> 7) + bankOrig) & 1) << 8) + (((iv & 127) >> 3) << 4) +
-                                   (((((iu >> 7) + (s32)pageOrig) & 1)) << 3) + ((iu & 127) >> 4);
-                        u32 pix = ((u32)iu & 15) + ((u32)iv & 7) * 16;
-                        u8 color = data->mapping[tic_tool_peek2(data->sheet.ptr, tile * 128 + pix)];
-
-                        if(color != TRANSPARENT_COLOR)
-                            tic_tool_poke4(screen, (u32)pixel, color);
-                    }
-                }
-                else if(data->sheet.segment->peek == tic_tool_peek1 && data->sheet.segment->tile_width == TIC_SPRITESIZE * 4 &&
-                        data->sheet.segment->nb_pages == 4)
-                {
-                    u32 bankOrig = data->sheet.segment->bank_orig;
-                    u32 pageOrig = data->sheet.segment->page_orig;
-
-                    for(s32 x = left, pixel = y * TIC80_WIDTH + left; x < right; x++, pixel++, u += du, vv += dv)
-                    {
-                        s32 iu = (s32)floor(u) & maskU;
-                        s32 iv = (s32)floor(vv) & maskV;
-                        u32 tile = ((((iv >> 7) + bankOrig) & 1) << 8) + (((iv & 127) >> 3) << 4) +
-                                   (((((iu >> 7) + (s32)pageOrig) & 3)) << 2) + ((iu & 127) >> 5);
-                        u32 pix = ((u32)iu & 31) + ((u32)iv & 7) * 32;
-                        u8 color = data->mapping[tic_tool_peek1(data->sheet.ptr, tile * 256 + pix)];
-
-                        if(color != TRANSPARENT_COLOR)
-                            tic_tool_poke4(screen, (u32)pixel, color);
-                    }
-                }
-                else
-                {
-                    for(s32 x = left, pixel = y * TIC80_WIDTH + left; x < right; x++, pixel++, u += du, vv += dv)
-                    {
-                        s32 iu = (s32)floor(u) & maskU;
-                        s32 iv = (s32)floor(vv) & maskV;
-                        u8 color = data->mapping[tic_tilesheet_getpix(&data->sheet, iu, iv)];
-
-                        if(color != TRANSPARENT_COLOR)
-                            tic_tool_poke4(screen, (u32)pixel, color);
-                    }
-                }
-                break;
-
-            case tic_map_texture:
-                for(s32 x = left, pixel = y * TIC80_WIDTH + left; x < right; x++, pixel++, u += du, vv += dv)
-                {
-                    s32 iu = mapWrap((s32)floor(u), MapWidth);
-                    s32 iv = mapWrap((s32)floor(vv), MapHeight);
-                    u8 idx = data->map[(iv >> 3) * TIC_MAP_WIDTH + (iu >> 3)];
-                    u32 tile = data->bankOrig * 256 + ((u32)idx >> 4) * 16 + ((u32)idx & 15);
-                    u32 pix = ((u32)iu & 7) + ((u32)iv & 7) * 8;
-                    u8 color = data->mapping[tic_tool_peek4(data->sheet.ptr, tile * 64 + pix)];
-
-                    if(color != TRANSPARENT_COLOR)
-                        tic_tool_poke4(screen, (u32)pixel, color);
-                }
-                break;
-
-            case tic_vbank_texture:
-                for(s32 x = left, pixel = y * TIC80_WIDTH + left; x < right; x++, pixel++, u += du, vv += dv)
-                {
-                    s32 iu = mapWrap((s32)floor(u), TIC80_WIDTH);
-                    s32 iv = mapWrap((s32)floor(vv), TIC80_HEIGHT);
-                    u8 color = data->mapping[tic_tool_peek4(data->vram->data, iv * TIC80_WIDTH + iu)];
-
-                    if(color != TRANSPARENT_COLOR)
-                        tic_tool_poke4(screen, (u32)pixel, color);
-                }
-                break;
-
-            default:
-                break;
-        }
+        drawTtriSpanAny(screen, y * TIC80_WIDTH + left, right - left, u, vv, du, dv, &tex, opaque);
     }
 
     return true;
@@ -2286,13 +2686,8 @@ void tic_api_ttri(tic_mem* tic,
 
     if(depth)
     {
-        switch(src)
-        {
-            case tic_tiles_texture: DRAW_TTRI(triTexTileShader); break;
-            case tic_map_texture: DRAW_TTRI(triTexMapShader); break;
-            case tic_vbank_texture: DRAW_TTRI(triTexVbankShader); break;
-            default: break;
-        }
+        ZBufferDirty = true;
+        drawTtriDepth(tic, t, &texData, src);
     }
     else if(!drawTtriSpans(tic, t, &texData, src))
     {

@@ -25,29 +25,46 @@
 #include "api.h"
 #include "studio/anim.h"
 #include "studio/fs.h"
-#include "studio/net.h"
 
 typedef struct Surf Surf;
+
+// One cart or folder in the browser's menu.
+typedef struct SurfItem
+{
+    char* label;
+    char* name;
+    tic_screen* cover;
+    tic_palette* palette;
+
+    bool coverLoading;
+    s32 coverRetry;
+    s32 token; // the item's opaque handle, 0 when the item carries none
+    bool dir;
+    bool project;
+} SurfItem;
 
 // The confirm the host asks: the screen hands its answer back through it.
 typedef void (*SurfConfirm)(void* host, bool yes, void* data);
 
-// What the browser gets once: the machine, its filesystem, net and config, and
-// the host actions it asks for.
+// The like's answer: created, the rating and the result the message line reports.
+typedef void (*SurfLikeDone)(bool created, s32 rating, fs_result result, void* data);
+
+// What the browser gets once: the machine, its filesystem and config, and the
+// host actions it asks for.
 typedef struct
 {
     void* host;
     tic_mem* tic;
     tic_fs* fs;
-    tic_net* net;
     struct Config* config;
 
-    void (*loadCart)(void* host, const char* name);
-    void (*loadByHash)(void* host, const char* name, const char* hash,
-                       const char* section, fs_done_callback done, void* data);
+    // The one load entry for every mount; the host answers with the load result.
+    void (*loadCart)(void* host, const char* name, s32 token, fs_done_cb done, void* data);
     void (*autoSave)(void* host);
     bool (*cartChanged)(void* host);
     void (*confirmLoadCart)(void* host, SurfConfirm callback, void* data);
+    void (*openItemPage)(void* host, s32 token);                            // the page for a listed cart's token
+    void (*likeCart)(void* host, s32 token, SurfLikeDone done, void* data); // the token, never the credential
     void (*run)(void* host);
     void (*exit)(void* host);
     bool (*isActive)(void* host);
@@ -59,16 +76,18 @@ struct Surf
 
     tic_mem* tic;
     struct tic_fs* fs;
-    struct tic_net* net;
     struct Config* config;
 
     bool init;
     bool loading;
+    bool likePending;
+    bool messageGreen; // the message is good news; an error is red
+    bool messageShown; // the message popup is on screen
+    s32 messageTicks;  // the popup's frame, from its slide-in to its slide-out
     s32 ticks;
+    s32 coversInFlight; // cover requests the screen may keep pending at once
 
-    // Cover requests the site has not answered yet, so the browser cannot
-    // hold every connection slot with them, see requestCover().
-    s32 coversInFlight;
+    char message[TICNAME_MAX]; // the last message the browser has to report
 
     struct
     {
@@ -88,6 +107,7 @@ struct Surf
             s32 menuHeight;
             s32 coverFade;
             s32 pos;
+            s32 messageY;
         } val;
 
         Movie* movie;

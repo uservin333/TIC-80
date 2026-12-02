@@ -47,6 +47,7 @@ typedef struct ConsoleAnswer ConsoleAnswer;
     macro(vram, "VRAM")         \
     macro(commands, "COMMANDS") \
     macro(api, "API")           \
+    macro(fill, "FILL")         \
     macro(keys, "KEYS")         \
     macro(buttons, "BUTTONS")   \
     macro(startup, "STARTUP")   \
@@ -63,6 +64,9 @@ typedef struct
     tic_mem* tic;
     struct tic_fs* fs;
     struct tic_net* net;
+#if !defined(__EMSCRIPTEN__)
+    struct tic_account* account;
+#endif
     const StudioConfig* config;
     MouseState* mouse;
 
@@ -109,7 +113,6 @@ typedef enum
     CONSOLE_ASK_CONFIRM,      // these rows: yes or no
     CONSOLE_ASK_CART_LOADED,  // take the loaded cart's identity, or refresh
     CONSOLE_ASK_CART_SAVE,    // save the cart under this name
-    CONSOLE_ASK_CART_FETCH,   // find and load the cart with this hash
     CONSOLE_ASK_EXPORT_SFX,   // write sample `index` to `name`
     CONSOLE_ASK_EXPORT_MUSIC, // write track `index` of bank `bank` to `name`
 
@@ -127,9 +130,6 @@ typedef struct
     // idea of the cart, which is what replacing one section asks for.
     const char* name;
     bool clear;
-
-    const char* hash;    // CART_FETCH
-    const char* section; // CART_FETCH
 
     s32 index; // EXPORT_SFX / EXPORT_MUSIC
     s32 bank;  // EXPORT_MUSIC
@@ -154,10 +154,10 @@ typedef struct
 // What the host answers with; which fields a kind sets is noted on the kind.
 struct ConsoleAnswer
 {
-    bool yes;            // CONFIRM
-    bool ok;             // EXPORT_SFX / EXPORT_MUSIC: it was written
-    CartSaveResult save; // CART_SAVE
-    const char* name;    // the cart's name after the ask: LOADED, SAVE, FETCH
+    bool yes;         // CONFIRM
+    bool ok;          // EXPORT_SFX / EXPORT_MUSIC: it was written
+    fs_result result; // CART_SAVE: the filesystem's answer
+    const char* name; // the cart's name after the ask: LOADED, SAVE
 };
 
 struct Console
@@ -166,6 +166,9 @@ struct Console
     tic_mem* tic;
     struct tic_fs* fs;
     struct tic_net* net;
+#if !defined(__EMSCRIPTEN__)
+    struct tic_account* account;
+#endif
     const StudioConfig* config;
     MouseState* mouse;
 
@@ -184,22 +187,31 @@ struct Console
     bool waiting;  // the host has taken the ask and owes an answer
     bool counting; // the command's ask is out: it counts on the answer
 
+#if !defined(__EMSCRIPTEN__)
+    // A `login` is waiting for its terminal answer: ESC cancels it, and the
+    // console holds the next command until then.
+    bool loginPending;
+
+    // The pairing's link and code and their places in the text: a click opens
+    // the link, and the code copies to the clipboard. On a platform with a
+    // browser the link carries the code, and the code line is left out.
+    struct
+    {
+        char url[512];
+        char code[TICNAME_MAX];
+        s32 urlBlock;
+        s32 urlSize;
+        s32 codeBlock;
+        s32 codeSize;
+    } login;
+#endif
+    bool fsPending; // the command's filesystem operation has not answered yet
+
     // The flow that asked, picking itself up when the answer comes.
     void (*onAnswer)(Console*, const ConsoleAnswer*);
 
-    // What a CART_FETCH needs when it is answered: the caller's callback and
-    // data, and the cart's own name, hash and section — owned here, because a
-    // public-directory load frees its strings the moment it has asked.
-    struct
-    {
-        fs_done_callback callback;
-        void* calldata;
-
-        char name[TICNAME_MAX];
-        char hash[TICNAME_MAX];
-        char section[TICNAME_MAX];
-
-    } fetch;
+    char loadedName[TICNAME_MAX]; // the resolved name the host is told about
+    char promptDir[TICNAME_MAX];  // the path the last printed prompt names
 
     struct
     {
@@ -286,6 +298,7 @@ void console_free(Console* console);
 void console_tick(Console* console);
 void console_answer(Console* console, const ConsoleAnswer* answer);
 void console_done(Console* console);
+void console_refresh(Console* console);
 bool console_active(const Console* console);
 void console_trace(Console* console, const char* text, u8 color);
 void console_error(Console* console, const char* info);

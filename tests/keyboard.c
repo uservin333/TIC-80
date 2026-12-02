@@ -138,6 +138,44 @@ static void testSystemText(tic_mem* tic)
     puts("system text ok");
 }
 
+static void testTextTyped(tic_mem* tic)
+{
+    press(tic, tic_key_3);
+    alsoDown(tic, tic_key_alt);
+
+    systemTextOwned = true;
+    systemText = '#';
+    assert(keyboard_text_typed(tic));
+    assert(keyboard_text(tic) == '#');
+    assert(!keyboard_text_typed(tic));
+
+    systemText = '\0';
+    assert(!keyboard_text_typed(tic));
+
+    systemTextOwned = false;
+    puts("typed text ok");
+}
+
+// The sokol layer keeps answering true with an empty character after the
+// queue's last one; the drain must end there, not spin on the empty answer.
+static void testFlushText(tic_mem* tic)
+{
+    systemTextOwned = true;
+    systemText = 'x';
+
+    keyboard_flush_text();
+
+    assert(systemText == '\0');
+
+    // The character an Alt shortcut read ahead is dropped as well.
+    systemText = 'y';
+    assert(keyboard_text_typed(tic));
+    keyboard_flush_text();
+    assert(keyboard_text(tic) == '\0');
+    systemTextOwned = false;
+    puts("flush text ok");
+}
+
 static void testClipboard(tic_mem* tic)
 {
     press(tic, tic_key_c);
@@ -168,6 +206,8 @@ int main(void)
     testEnter(tic);
     testText(tic);
     testSystemText(tic);
+    testTextTyped(tic);
+    testFlushText(tic);
     testClipboard(tic);
 
     tic_core_close(tic);

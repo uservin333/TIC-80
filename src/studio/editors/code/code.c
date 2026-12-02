@@ -22,10 +22,13 @@
 
 #include "code.h"
 #include "find.h"
+#include "fontmap.h"
 #include "minimap.h"
+#include "picker.h"
 #include "vi.h"
 #include "studio/ui.h"
 #include "studio/icons.h"
+#include "studio/keyboard.h"
 #include "studio/system.h"
 
 #include <stdio.h>
@@ -295,7 +298,36 @@ static inline s32 getFontWidth(Code* code)
 
 static inline void drawChar(tic_mem* tic, char symbol, s32 x, s32 y, u8 color, bool alt)
 {
-    tic_api_print(tic, (char[]){symbol, '\0'}, x, y, color, true, 1, alt);
+    // The editor carries glyph cells; print takes the character the cell draws.
+    char text[8] = {0};
+    const u32 codepoint = tic_font_codepoint((u8)symbol);
+
+    if(codepoint)
+        tic_font_utf8_encode(codepoint, text);
+    else
+        text[0] = '?';
+
+    tic_api_print(tic, text, x, y, color, true, 1, alt);
+}
+
+// The font cell of the character at pos: ASCII as itself, a mapped code point
+// as its slot, an unknown one as '?'. Returns the character's byte length.
+static char codeCell(const char* pos, s32* length)
+{
+    u32 codepoint = 0;
+    *length = tic_font_utf8_next(pos, 4, &codepoint);
+
+    // The control cells now hold collection glyphs; a control character draws
+    // a blank, and the tab's blanks come from drawTab.
+    if(codepoint < 0x20 || codepoint == 0x7F)
+        return ' ';
+
+    if(codepoint < 0x80)
+        return (char)codepoint;
+
+    const u8 slot = tic_font_slot(codepoint);
+
+    return slot == TIC_FONT_SLOT_NONE ? '?' : (char)slot;
 }
 
 static void drawTab(Code* code, s32 x, s32 y, s32 width, u8 color)
@@ -304,7 +336,7 @@ static void drawTab(Code* code, s32 x, s32 y, s32 width, u8 color)
 
     for(s32 offset = 0; offset < width; offset += getFontWidth(code))
     {
-        drawChar(tic, '\t', x, y, color, code->altFont);
+        drawChar(tic, ' ', x, y, color, code->altFont);
         x += getFontWidth(code);
     }
 }
@@ -317,7 +349,7 @@ static bool isCursorVisible(Code* code)
     return code->cursor.delay || code->tickCounter % TEXT_CURSOR_BLINK_PERIOD < TEXT_CURSOR_BLINK_PERIOD / 2;
 }
 
-static void drawCursor(Code* code, s32 x, s32 y, char symbol)
+static void drawCursor(Code* code, s32 x, s32 y, char symbol, bool hasSymbol)
 {
     bool inverse = isCursorVisible(code);
 
@@ -331,7 +363,7 @@ static void drawCursor(Code* code, s32 x, s32 y, char symbol)
 
         tic_api_rect(code->tic, x - 1, y - 1, width, TIC_FONT_HEIGHT + 1, code->view->theme.cursor);
 
-        if(symbol && !alt)
+        if(hasSymbol && !alt)
             drawChar(code->tic, symbol, x, y, code->view->theme.BG, code->altFont);
     }
 }
@@ -409,7 +441,8 @@ static void drawCode(Code* code, bool withCursor)
         s32 x;
         s32 y;
         char symbol;
-    } cursor = {-1, -1, 0};
+        bool hasSymbol;
+    } cursor = {-1, -1, 0, false};
     struct
     {
         s32 x;
@@ -420,11 +453,14 @@ static void drawCode(Code* code, bool withCursor)
 
     while(*pointer)
     {
-        char symbol = *pointer;
+        s32 length = 1;
+        char symbol = codeCell(pointer, &length);
+        const bool tab = *pointer == '\t';
+        const bool newline = *pointer == '\n';
         s32 x_offset = getFontWidth(code);
         s32 column = (x - xStart) / getFontWidth(code);
 
-        if(symbol == '\t')
+        if(tab)
             x_offset *= getTabColumnWidth(&code->text, column);
 
         if(x >= -getFontWidth(code) && x < rect.x + rect.w && y >= -TIC_FONT_HEIGHT && y < TIC80_HEIGHT)
@@ -434,11 +470,8 @@ static void drawCode(Code* code, bool withCursor)
                 if(code->shadowText)
                     tic_api_rect(code->tic, x, y, getFontWidth(code) + 1, TIC_FONT_HEIGHT + 1, tic_color_black);
 
-                if(symbol == '\t')
+                if(tab)
                 {
-                    //NOTE: this logic assumes that the tab character is blank
-                    //is someone made a custom character for tab it won't show up
-                    //in the selection
                     drawTab(code, x, y, x_offset, tic_color_dark_grey);
                     tic_api_rect(code->tic, x - 1, y - 1, x_offset, TIC_FONT_HEIGHT + 1, selectColor);
                 }
@@ -451,9 +484,9 @@ static void drawCode(Code* code, bool withCursor)
             else
             {
                 if(code->shadowText)
-                    drawChar(code->tic, symbol, x + 1, y + 1, 0, code->altFont);
+                    drawChar(code->tic, tab || newline ? ' ' : symbol, x + 1, y + 1, 0, code->altFont);
 
-                if(symbol == '\t')
+                if(tab)
                     drawTab(code, x, y, x_offset, colors[syntaxPointer->syntax]);
                 else
                     drawChar(code->tic, symbol, x, y, colors[syntaxPointer->syntax], code->altFont);
@@ -461,7 +494,7 @@ static void drawCode(Code* code, bool withCursor)
         }
 
         if(code->text.cursor.position == pointer)
-            cursor.x = x, cursor.y = y, cursor.symbol = symbol;
+            cursor.x = x, cursor.y = y, cursor.symbol = (tab || newline) ? ' ' : symbol, cursor.hasSymbol = true;
 
         if(code->matchedDelim == pointer)
         {
@@ -469,7 +502,7 @@ static void drawCode(Code* code, bool withCursor)
             matchedDelim.color = colors[syntaxPointer->syntax];
         }
 
-        if(symbol == '\n')
+        if(newline)
         {
             x = xStart;
             y += STUDIO_TEXT_HEIGHT;
@@ -482,8 +515,8 @@ static void drawCode(Code* code, bool withCursor)
         else
             x += x_offset;
 
-        pointer++;
-        syntaxPointer++;
+        pointer += length;
+        syntaxPointer += length;
     }
 
     drawGutter(code);
@@ -493,7 +526,7 @@ static void drawCode(Code* code, bool withCursor)
         cursor.x = x, cursor.y = y;
 
     if(withCursor && cursor.x >= gutterWidth && cursor.x < rect.x + rect.w && cursor.y >= 0)
-        drawCursor(code, cursor.x, cursor.y, cursor.symbol);
+        drawCursor(code, cursor.x, cursor.y, cursor.symbol, cursor.hasSymbol);
 
     if(matchedDelim.symbol)
     {
@@ -544,7 +577,7 @@ static void getCursorPosition(Code* code, s32* x, s32* y)
         else
             column++;
 
-        pointer++;
+        pointer = text_next(pointer);
     }
 
     if(x) *x = column;
@@ -567,7 +600,7 @@ static s32 getVisualCursorColumn(Code* code)
         else
             column++;
 
-        pointer++;
+        pointer = text_next(pointer);
     }
 
     return column;
@@ -689,7 +722,7 @@ static void setCursorPosition(Code* code, s32 cx, s32 cy)
         else
             x++;
 
-        pointer++;
+        pointer = text_next(pointer);
     }
 
     updateCursorPosition(code, pointer);
@@ -878,6 +911,9 @@ static void copyFromClipboard(Code* code, bool killSelection)
                     if(codeSize + size > MAX_CODE)
                     {
                         size = MAX_CODE - codeSize;
+
+                        // The cut keeps a whole character, not half its bytes.
+                        size = (size_t)(text_snap(clipboard, clipboard + size) - clipboard);
                         clipboard[size] = '\0';
                     }
                 }
@@ -1043,20 +1079,29 @@ static void updateSidebarCode(Code* code)
 
 static void drawFilterMatch(Code* code, s32 x, s32 y, const char* orig, s32 size, const char* filter)
 {
-    while(size--)
+    const char* end = orig + size;
+
+    while(orig < end && *orig)
     {
-        bool match = tolower((u8)(*orig)) == tolower((u8)(*filter));
+        s32 length = 1;
+        char symbol = codeCell(orig, &length);
+
+        if(*orig == '\t' || *orig == '\n')
+            symbol = ' ';
+
+        bool match = tolower((u8)symbol) == tolower((u8)(*filter));
         u8 color = match ? tic_color_orange : tic_color_white;
 
         if(code->shadowText)
-            drawChar(code->tic, *orig, x + 1, y + 1, tic_color_black, code->altFont);
+            drawChar(code->tic, symbol, x + 1, y + 1, tic_color_black, code->altFont);
 
-        drawChar(code->tic, *orig, x, y, color, code->altFont);
+        drawChar(code->tic, symbol, x, y, color, code->altFont);
         x += getFontWidth(code);
+
         if(match)
             filter++;
 
-        orig++;
+        orig += length;
     }
 }
 
@@ -1104,6 +1149,9 @@ static void setCodeMode(Code* code, s32 mode)
 {
     if(isIdle(code) && (s32)code->mode != mode)
     {
+        // The map is an edit-mode overlay; the popup and the sidebar replace it.
+        picker_hide(&code->picker);
+
         code->anim.movie = resetMovie(&code->anim.show);
 
         //so that in edit mode we can refer back to the most recently
@@ -1147,6 +1195,38 @@ void codeBookmarks(Code* code)
 void codeOutline(Code* code)
 {
     setCodeMode(code, TEXT_OUTLINE_MODE);
+}
+
+void codePicker(Code* code)
+{
+    if(!isIdle(code) || code->mode != TEXT_EDIT_MODE)
+        return;
+
+    picker_open(&code->picker);
+    // The map opens on the face the editor is drawing with.
+    code->picker.view.face = code->view->options.altFont;
+    keyboard_flush_text();
+}
+
+// The studio is leaving the editor: the map goes with it.
+void codePickerHide(Code* code)
+{
+    picker_hide(&code->picker);
+}
+
+// ESC closes the picker before the studio's own escape sends the key on.
+bool codePickerEscape(Code* code)
+{
+    if(!picker_active(&code->picker))
+        return false;
+
+    if(code->picker.view.open)
+    {
+        picker_close(&code->picker);
+        keyboard_flush_text();
+    }
+
+    return true;
 }
 
 // moves a cursor end past an edit of delta chars at at, so that it stays with
@@ -1225,6 +1305,99 @@ static bool clipboardHasNewline()
         tic_sys_clipboard_free(clipboard);
     }
     return found;
+}
+
+// The picker's insertion: the text replaces the selection, and one undo brings
+// the text before it back.
+static void pickerInsert(void* host, const char* text)
+{
+    Code* code = host;
+    char* pos = code->text.cursor.position;
+    char* sel = code->text.cursor.selection;
+    const bool selected = sel && sel != pos;
+    const s32 size = (s32)strlen(text);
+    const size_t base = strlen(code->text.src) -
+                        (selected ? (size_t)(MAX(sel, pos) - MIN(sel, pos)) : 0);
+
+    if(size <= 0 || base + (size_t)size > (size_t)MAX_CODE)
+        return;
+
+    if(selected)
+    {
+        char* start = MIN(sel, pos);
+
+        deleteCode(&code->text, start, MAX(sel, pos));
+        code->text.cursor.selection = NULL;
+        pos = start;
+    }
+
+    insertCodeSize(&code->text, pos, text, size);
+    code->text.cursor.position = pos + size;
+
+    history(&code->text);
+    parseSyntaxColor(&code->text);
+    updateColumn(&code->text);
+    updateEditor(code);
+}
+
+static PickerDeps pickerDeps(Code* code)
+{
+    return (PickerDeps){
+        .host = code,
+        .insert = pickerInsert,
+    };
+}
+
+// While the picker is open it owns the keys and the pointer; the editor's own
+// editing stays closed.
+static void processPicker(Code* code)
+{
+    PickerDeps deps = pickerDeps(code);
+    // clang-format off
+    static const tic_key Keys[] =
+        {
+            tic_key_left,
+            tic_key_right,
+            tic_key_up,
+            tic_key_down,
+            tic_key_tab,
+            tic_key_return,
+            tic_key_numpadenter,
+            tic_key_escape,
+        };
+    // clang-format on
+
+    for(s32 i = 0; i < COUNT_OF(Keys); i++)
+        if(keyPressed(code, Keys[i]) && picker_key(&code->picker, &deps, Keys[i]))
+            break;
+
+    // A character inserted behind the map can be taken back right away.
+    if(keyPressed(code, tic_key_backspace))
+        backspaceChar(code);
+
+    if(!code->picker.view.open)
+    {
+        keyboard_flush_text();
+        return;
+    }
+
+    if(!code->view->frame.pointerOwned)
+    {
+        const tic_point mouse = tic_api_mouse(code->tic);
+
+        picker_hover(&code->picker, mouse.x, mouse.y);
+
+        if(code->deps.mouse[tic_mouse_left].click)
+        {
+            picker_click(&code->picker, &deps, mouse.x, mouse.y);
+            // The picker owns the pointer while open: a click that closes the
+            // map must not also toggle a bookmark under it.
+            code->deps.mouse[tic_mouse_left].click = false;
+        }
+
+        if(!code->picker.view.open)
+            keyboard_flush_text();
+    }
 }
 
 static void updateGotoCode(Code* code);
@@ -1339,6 +1512,14 @@ static void processKeyboard(Code* code)
     tic_mem* tic = code->tic;
 
     const bool emacsMode = code->view->options.emacs;
+
+    // The picker's door is the same in every keybinding: ALT+C.
+    if(!code->view->frame.captured && keyPressed(code, tic_key_c) && tic_api_key(tic, tic_key_alt) &&
+       !keyboard_text_typed(tic))
+    {
+        codePicker(code);
+        return;
+    }
 
     if(code->view->options.vi)
     {
@@ -1730,6 +1911,32 @@ static void processMouse(Code* code)
 
 static void textEditTick(Code* code)
 {
+    if(picker_active(&code->picker))
+    {
+        picker_tick(&code->picker);
+
+        const tic_point mouse = tic_api_mouse(code->tic);
+        ui_cursor(code->tic, picker_contains(&code->picker, mouse.x, mouse.y)
+                                 ? tic_cursor_hand
+                                 : tic_cursor_arrow);
+
+        if(code->picker.view.open)
+            processPicker(code);
+        else
+            keyboard_flush_text();
+
+        tic_api_cls(code->tic, code->view->theme.BG);
+
+        drawCode(code, false);
+        drawStatus(code);
+
+        if(picker_active(&code->picker))
+            picker_draw(&code->picker, code->tic, code->view->theme.FG,
+                        code->view->theme.select);
+
+        return;
+    }
+
     tic_mem* tic = code->tic;
 
     // process scroll
@@ -1766,6 +1973,20 @@ static void textEditTick(Code* code)
     drawStatus(code);
 }
 
+// The popup's bar counts glyphs: one code point, one cell.
+static s32 glyphCount(const char* text)
+{
+    s32 width = 0;
+
+    for(const char* ptr = text; *ptr;)
+    {
+        ptr += tic_font_utf8_length(ptr);
+        width++;
+    }
+
+    return width;
+}
+
 static void drawPopupBar(Code* code, const char* title)
 {
     s32 pos = code->anim.pos;
@@ -1786,7 +2007,7 @@ static void drawPopupBar(Code* code, const char* title)
 
     tic_api_print(code->tic, code->popup.text, TextX + (s32)strlen(title) * getFontWidth(code), textY, tic_color_white, true, 1, code->altFont);
 
-    drawCursor(code, TextX + (s32)(strlen(title) + strlen(code->popup.text)) * getFontWidth(code), textY, ' ');
+    drawCursor(code, TextX + (glyphCount(title) + glyphCount(code->popup.text)) * getFontWidth(code), textY, ' ', true);
 }
 
 static void updateFindCode(Code* code, const char* pos)
@@ -1831,7 +2052,11 @@ static void textFindTick(Code* code)
     {
         if(*code->popup.text)
         {
-            code->popup.text[strlen(code->popup.text) - 1] = '\0';
+            // The text may have come from a selection: delete a whole character.
+            char* end = code->popup.text + strlen(code->popup.text);
+            char* start = text_prev(code->popup.text, end);
+
+            *start = '\0';
             updateFindCode(code, strstr(code->text.src, code->popup.text));
         }
     }
@@ -1870,8 +2095,12 @@ static void textReplaceTick(Code* code)
     {
         if(*code->popup.text && code->popup.offset == NULL) //still in "find" mode
         {
-            code->popup.offset = code->popup.text + strlen(code->popup.text);
-            strcat(code->popup.text, " WITH:");
+            // The suffix has to fit the field: the bar's buffer is 34 bytes.
+            if(strlen(code->popup.text) + strlen(" WITH:") < sizeof code->popup.text)
+            {
+                code->popup.offset = code->popup.text + strlen(code->popup.text);
+                strcat(code->popup.text, " WITH:");
+            }
         }
         else if(*code->popup.text)
         {
@@ -1911,12 +2140,15 @@ static void textReplaceTick(Code* code)
     {
         if(*code->popup.text && code->popup.offset == NULL)
         {
-            code->popup.text[strlen(code->popup.text) - 1] = '\0';
+            char* end = code->popup.text + strlen(code->popup.text);
+            *text_prev(code->popup.text, end) = '\0';
         }
         else if(*code->popup.text)
         {
-            if(strlen(code->popup.offset) - strlen(" WITH:") > 0)
-                code->popup.text[strlen(code->popup.text) - 1] = '\0';
+            char* end = code->popup.text + strlen(code->popup.text);
+
+            if(end > code->popup.offset + strlen(" WITH:"))
+                *text_prev(code->popup.offset, end) = '\0';
         }
     }
 
@@ -2523,6 +2755,8 @@ void initCode(Code* code, const CodeDeps* deps)
     code->anim.minimapMovie = &code->anim.idle;
     code->anim.gutterMovie = &code->anim.idle;
     code->anim.statusbarMovie = &code->anim.idle;
+
+    picker_init(&code->picker);
 
     text_init(&code->text, src->data, (TextOptions){0}, textHistoryEnabled, code);
 

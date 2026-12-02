@@ -125,6 +125,7 @@ enum
     CodeActionSidebar,
     CodeActionStatusbar,
     CodeActionMinimap,
+    CodeActionPicker,
 };
 
 enum
@@ -246,6 +247,7 @@ static void menubarCodeAction(void* data, s32 id)
         case CodeActionSidebar: studioCodeViewToggle(studio, CodeViewSidebar); break;
         case CodeActionStatusbar: studioCodeViewToggle(studio, CodeViewStatusbar); break;
         case CodeActionMinimap: studioCodeViewToggle(studio, CodeViewMinimap); break;
+        case CodeActionPicker: codePicker(code); break;
     }
 }
 
@@ -752,6 +754,7 @@ static MenuBarItem MenubarCodeApp[] =
         MENU_ITEM_ICON("GOTO", "CTRL+G", menubarCodeAction, CodeActionGoto, tic_icon_goto),
         MENU_ITEM_ICON("BOOKMARKS", "CTRL+B", menubarCodeAction, CodeActionBookmarks, tic_icon_bookmark),
         MENU_ITEM_ICON("OUTLINE", "CTRL+O", menubarCodeAction, CodeActionOutline, tic_icon_outline),
+        MENU_ITEM("CHARMAP", "ALT+C", menubarCodeAction, CodeActionPicker),
         MENU_SEPARATOR,
         MENU_TOGGLE("TINY FONT", "ALT+F", menubarCodeAction, CodeActionFont),
         MENU_TOGGLE_ICON("SHADOW", "ALT+S", menubarCodeAction, CodeActionShadow, tic_icon_shadow),
@@ -1304,7 +1307,7 @@ void studiomenu_sync_editor(Studio* studio, Menubar* bar, EditorMode mode, void*
 
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionGrid, map->canvas.grid);
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionRandom, map->canvas.random);
-            menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionTileset, map->anim.pos.sheet >= 0);
+            menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionTileset, map->anim.pos.sheet <= 0);
 
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionDraw, map->mode == MAP_DRAW_MODE);
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionDrag, map->mode == MAP_DRAG_MODE);
