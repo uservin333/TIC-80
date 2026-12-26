@@ -11,6 +11,7 @@
 #include "core/core.h"
 #include "fontmap.h"
 #include "tools.h"
+#include "ext/png.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -454,6 +455,198 @@ static void testLoad(void)
     hostFree(host);
 }
 
+// A command's error marks the console; a clean command does not. The CLI run
+// turns the mark into its exit status.
+static void testCommandFailure(void)
+{
+    {
+        Host* host = hostNew("load no-such-cart.tic");
+        ConsoleAsk ask = hostTick(host);
+        assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+        hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+        hostTick(host);
+        assert(console_failed(host->console));
+        hostFree(host);
+    }
+
+    {
+        Host* host = hostNew("help ls");
+        ConsoleAsk ask = hostTick(host);
+        assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+        hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+        hostTick(host);
+        assert(!console_failed(host->console));
+        hostFree(host);
+    }
+
+    {
+        Host* host = hostNew("load");
+        ConsoleAsk ask = hostTick(host);
+        assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+        hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+        hostTick(host);
+        assert(console_failed(host->console));
+        hostFree(host);
+    }
+
+    {
+        Host* setup = hostNew(NULL);
+        static const u8 Data = 0;
+        bool saved = false;
+        tic_fs_save(setup->fs, "not-a-folder.tic", &Data, 1, onSaved, &saved);
+        assert(saved);
+        hostFree(setup);
+    }
+
+    {
+        Host* host = hostNew("cd not-a-folder.tic");
+        ConsoleAsk ask = hostTick(host);
+        assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+        hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+        hostTick(host);
+        assert(console_failed(host->console));
+        tic_fs_delfile(host->fs, "not-a-folder.tic");
+        hostFree(host);
+    }
+}
+
+// A section load replaces one part and keeps the cart's name: the message says
+// which part, and points at no RUN.
+static void testLoadSection(void)
+{
+    Host* host = hostNew("load smoke.tic screen");
+    putCart(host, "smoke.tic");
+
+    ConsoleAsk ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    host->view.cartChanged = true;
+
+    ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_CONFIRM);
+    hostAnswer(host, (ConsoleAnswer){.yes = true});
+
+    ask = hostTake(host);
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    assert(ask.name == NULL);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    assert(said(host, "screen loaded!"));
+    assert(!said(host, "use RUN"));
+
+    tic_fs_delfile(host->fs, "smoke.tic");
+
+    hostFree(host);
+}
+
+// A file the decoder rejects reports the file, whatever broke it.
+static void assertScreenImportRejected(const char* file, const void* data, s32 size)
+{
+    char cmd[TICNAME_MAX + sizeof "import screen "];
+    snprintf(cmd, sizeof cmd, "import screen %s", file);
+
+    Host* host = hostNew(cmd);
+    ConsoleAsk ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    bool saved = false;
+    tic_fs_save(host->fs, file, data, size, onSaved, &saved);
+    assert(saved);
+
+    hostTick(host);
+
+    char message[TICNAME_MAX + 64];
+    snprintf(message, sizeof message, "%s is not a valid PNG file", file);
+    assert(said(host, message));
+    assert(!said(host, "not imported"));
+
+    tic_fs_delfile(host->fs, file);
+    hostFree(host);
+}
+
+// A screen import that fails says why: a file the decoder rejects, or one that
+// is not the screen's size.
+static void testImportScreenErrors(void)
+{
+    static const u8 NotPng[] = "not a png";
+    static const u8 ShortPng[] = "abc";
+    static const u8 CutPng[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00};
+
+    assertScreenImportRejected("bad.png", NotPng, sizeof NotPng - 1);
+    assertScreenImportRejected("abc.png", ShortPng, sizeof ShortPng - 1);
+    assertScreenImportRejected("cut.png", CutPng, sizeof CutPng);
+
+    Host* host = hostNew("import screen small.png");
+    ConsoleAsk ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    png_rgba* pixels = calloc(4, sizeof(png_rgba));
+    assert(pixels);
+    png_img img = {.width = 2, .height = 2, .pixels = pixels};
+    png_buffer png = png_write(img, (png_buffer){NULL, 0});
+    free(pixels);
+    assert(png.data);
+
+    bool saved = false;
+    tic_fs_save(host->fs, "small.png", png.data, png.size, onSaved, &saved);
+    assert(saved);
+
+    free(png.data);
+
+    hostTick(host);
+    assert(said(host, "small.png is 2x2, need 240x136"));
+    assert(!said(host, "not imported"));
+
+    tic_fs_delfile(host->fs, "small.png");
+    hostFree(host);
+}
+
+// A full-size screen imports; the same file cut inside its image data fails
+// after the decoder has allocated the image.
+static void testImportScreenData(void)
+{
+    const s32 Pixels = TIC80_WIDTH * TIC80_HEIGHT;
+    png_img img = {.width = TIC80_WIDTH, .height = TIC80_HEIGHT, .pixels = calloc(Pixels, sizeof(png_rgba))};
+    assert(img.pixels);
+
+    for(s32 i = 0; i < Pixels; i++)
+        img.pixels[i] = (png_rgba){.r = (u8)i, .g = (u8)(i >> 8), .b = (u8)(i >> 16), .a = 0xff};
+
+    png_buffer png = png_write(img, (png_buffer){NULL, 0});
+    assert(png.data);
+    assert(png.size > 100);
+
+    free(img.pixels);
+
+    {
+        Host* host = hostNew("import screen full.png");
+        ConsoleAsk ask = hostTick(host);
+        assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+        hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+        bool saved = false;
+        tic_fs_save(host->fs, "full.png", png.data, png.size, onSaved, &saved);
+        assert(saved);
+
+        hostTick(host);
+        assert(said(host, "full.png imported :)"));
+
+        tic_fs_delfile(host->fs, "full.png");
+        hostFree(host);
+    }
+
+    assertScreenImportRejected("idat.png", png.data, png.size / 2);
+
+    free(png.data);
+}
+
 // The cart the console saves is the host's to write; the answer carries what
 // the console prints, and the host's other way in is its functions.
 static void testSave(void)
@@ -545,6 +738,76 @@ static void testExportNative(void)
     hostFree(host);
 }
 
+// An export named a .tic targets a cartridge's own path, whatever the case:
+// the command refuses it before any request (#2508).
+static void testExportOverCart(void)
+{
+    static const char* Commands[] = {"export linuxarm smoke.tic", "export linuxarm smoke.TIC"};
+
+    for(s32 i = 0; i < COUNT_OF(Commands); i++)
+    {
+        Host* host = hostNew(Commands[i]);
+        ConsoleAsk ask = hostTick(host);
+
+        assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+        hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+        netCallback = NULL;
+        netUrl[0] = '\0';
+        hostTick(host);
+
+        // Nothing was fetched, so nothing could have been written over the cart.
+        assert(netCallback == NULL);
+        assert(said(host, "is a cartridge"));
+
+        hostFree(host);
+    }
+}
+
+// The loaded cart is protected whatever its format: the console knows the
+// name it loaded, so a PNG cart cannot be overwritten by a sprites export.
+static void testExportOverLoadedCart(void)
+{
+    Host* host = hostNew("export sprites smoke.png");
+    snprintf(host->console->loadedName, sizeof host->console->loadedName, "%s", "smoke.png");
+
+    ConsoleAsk ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    hostTick(host);
+
+    assert(said(host, "is a cartridge"));
+
+    hostFree(host);
+}
+
+// An export that appends its extension is refused by the final name too: a
+// sprites export named `game` would write `game.png`, the loaded PNG cart.
+static void testExportBareNameOverLoadedCart(void)
+{
+    char root[] = "/tmp/tic80-export-XXXXXX";
+    assert(mkdtemp(root));
+
+    Host* host = hostNewAt(root, "export sprites game");
+    snprintf(host->console->loadedName, sizeof host->console->loadedName, "%s", "game.png");
+
+    ConsoleAsk ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    hostTick(host);
+
+    char path[TICNAME_MAX];
+    snprintf(path, sizeof path, "%s/game.png", root);
+
+    assert(!fs_exists(path));
+    assert(said(host, "is a cartridge"));
+
+    hostFree(host);
+    rmdir(root);
+}
+
 // The fetch reports every chunk; the console redraws one GET line instead of
 // appending one per report, and the result takes its place.
 static void testExportProgress(void)
@@ -594,7 +857,15 @@ static void testExportError(void)
     assert(netCallback);
 
     answerNetProgress(50, 100);
+
+    // Every failure is tried again; the error is reported when the attempts
+    // are spent.
     answerNetError();
+    assert(netCallback);
+    answerNetError();
+    assert(netCallback);
+    answerNetError();
+    assert(!netCallback);
 
     char expected[TICNAME_MAX * 2];
     sprintf(expected, ">export linuxarm smoke\nGET %s [50%%]\nfile downloading error :(\n>\n", netUrl);
@@ -607,8 +878,119 @@ static void testExportError(void)
     hostFree(host);
 }
 
+// A sporadic download failure is tried again, and a later success is not
+// reported as an error.
+static void testExportRetry(void)
+{
+    Host* host = hostNew("export linuxarm smoke");
+    ConsoleAsk ask = hostTick(host);
+
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    hostTick(host);
+    assert(netCallback);
+    assert(strcmp(netUrl, "/export/" TIC_VERSION_DIR "/linuxarm") == 0);
+
+    answerNetError();
+    assert(netCallback);
+    assert(strcmp(netUrl, "/export/" TIC_VERSION_DIR "/linuxarm") == 0);
+
+    answerNetError();
+    assert(netCallback);
+
+    const u8 stub[] = "stub";
+    answerNetDone(stub, sizeof stub - 1);
+
+    assert(said(host, "smoke exported :)"));
+    assert(!said(host, "file downloading error"));
+
+    tic_fs_delfile(host->fs, "smoke");
+    hostFree(host);
+
+    puts("export retry ok");
+}
+
+// The export's page stage retries its own request, not the stub's.
+static void testExportHtmlPageRetry(void)
+{
+    Host* host = hostNew("export html smoke");
+    ConsoleAsk ask = hostTick(host);
+
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    hostTick(host);
+    assert(netCallback);
+    assert(strcmp(netUrl, "/export/" TIC_VERSION_DIR "/html") == 0);
+
+    // The stub arrives; the page is asked for.
+    const u8 stub[] = "stub";
+    answerNetDone(stub, sizeof stub - 1);
+    assert(netCallback);
+
+    char page[TICNAME_MAX];
+    sprintf(page, "/js/" TIC_VERSION_DIR "/index.html");
+    assert(strcmp(netUrl, page) == 0);
+
+    answerNetError();
+    assert(netCallback);
+    assert(strcmp(netUrl, page) == 0);
+
+    answerNetError();
+    assert(netCallback);
+
+    answerNetError();
+    assert(!netCallback);
+    assert(said(host, "file downloading error"));
+
+    hostFree(host);
+
+    puts("export page retry ok");
+}
+
 // The --cmd batch: when the launch keeps its commands and every one of them has
 // run, the host is told to show the console again for the next run.
+// A stub that needed a retry does not spend the page's attempts: the page
+// stage starts its own three.
+static void testExportHtmlStubRetry(void)
+{
+    Host* host = hostNew("export html smoke");
+    ConsoleAsk ask = hostTick(host);
+
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    hostTick(host);
+    assert(netCallback);
+
+    answerNetError();
+    assert(netCallback);
+
+    // The stub arrives on its second attempt; the page is then asked for.
+    const u8 stub[] = "stub";
+    answerNetDone(stub, sizeof stub - 1);
+    assert(netCallback);
+
+    char page[TICNAME_MAX];
+    sprintf(page, "/js/" TIC_VERSION_DIR "/index.html");
+    assert(strcmp(netUrl, page) == 0);
+
+    // The page's own three attempts, none spent by the stub's retry.
+    answerNetError();
+    assert(netCallback);
+    answerNetError();
+    assert(netCallback);
+
+    answerNetError();
+    assert(!netCallback);
+    assert(said(host, "file downloading error"));
+
+    hostFree(host);
+
+    puts("export stub retry ok");
+}
+
 static void testReplay(void)
 {
     Host* host = hostNew("run");
@@ -1110,6 +1492,124 @@ static void testMiddlePaste(void)
     puts("middle paste ok");
 }
 
+// Prints `text` until a message no longer moves the cursor: the tail is
+// pinned to the buffer's last row. The row it returns holds the prompt.
+static s32 fillToBufferEnd(Host* host, const char* text)
+{
+    s32 row = -1;
+
+    for(s32 i = 0; i < 2000; i++)
+    {
+        row = host->console->cursor.pos.y;
+        console_trace(host->console, text, tic_color_white);
+
+        if(host->console->cursor.pos.y == row)
+            break;
+    }
+
+    assert(host->console->cursor.pos.y == row);
+    return row;
+}
+
+// A full buffer wraps on its last row, and the line's first letter stays: it
+// used to be written past the buffer and lost by the next scroll.
+static void testWrapAtBufferEnd(void)
+{
+    Host* host = hostNew(NULL);
+    ConsoleAsk ask = hostTick(host);
+
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    static const char Message[] = "This message confirms that the trace command does the proper line wrapping.";
+    static const char Wrapped[] = "command does the proper line wrapping.";
+
+    const s32 row = fillToBufferEnd(host, Message);
+
+    // The wrapped line is the row above the prompt, its first letter intact.
+    const char* line = host->console->text + (row - 1) * ConsoleRow;
+    assert(memcmp(line, Wrapped, sizeof Wrapped - 1) == 0);
+
+    hostFree(host);
+    puts("wrap at buffer end ok");
+}
+
+// On the buffer's last row the prompt has room for one line: a recalled
+// command longer than that must be cut, not copied past the buffer.
+static void testHistoryAtBufferEnd(void)
+{
+    Host* host = hostNew(NULL);
+    ConsoleAsk ask = hostTick(host);
+
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    static char command[200];
+    memset(command, 'a', sizeof command - 1);
+
+    // Type and run it: the console keeps it in its history.
+    tic_sys_clipboard_set(command);
+    pressKey(host, tic_key_v, tic_key_ctrl);
+    hostTick(host);
+    pressKey(host, tic_key_return, 0);
+    hostTick(host);
+
+    fillToBufferEnd(host, "fill the console buffer to its last row");
+
+    // Recall it: the prompt has ConsoleRow - 1 cells left, less the terminator.
+    pressKey(host, tic_key_up, 0);
+    hostTick(host);
+
+    assert(host->console->input.pos <= ConsoleRow - 2);
+    assert(memcmp(host->console->input.text, command, host->console->input.pos) == 0);
+
+    free(Clipboard);
+    Clipboard = NULL;
+    hostFree(host);
+
+    puts("history at buffer end ok");
+}
+
+// The prompt at the buffer's last row holds one line: a paste that would push
+// the input's end past the buffer is refused, not written out of bounds.
+static void testPasteAtBufferEnd(void)
+{
+    Host* host = hostNew(NULL);
+    ConsoleAsk ask = hostTick(host);
+
+    assert(ask.kind == CONSOLE_ASK_CART_LOADED);
+    hostAnswer(host, (ConsoleAnswer){.name = ""});
+
+    fillToBufferEnd(host, "fill the console buffer to its last row");
+
+    static char line[ConsoleRow - 1];
+    memset(line, 'b', sizeof line - 1);
+
+    tic_sys_clipboard_set(line);
+    pressKey(host, tic_key_v, tic_key_ctrl);
+    hostTick(host);
+
+    assert(host->console->input.pos == ConsoleRow - 2);
+    assert(host->console->input.text[ConsoleRow - 2] == '\0');
+
+    // One cell into the line, a paste would move the terminator past the buffer.
+    pressKey(host, tic_key_left, 0);
+    hostTick(host);
+
+    tic_sys_clipboard_set("x");
+    pressKey(host, tic_key_v, tic_key_ctrl);
+    hostTick(host);
+
+    assert(host->console->input.pos == ConsoleRow - 3);
+    assert(host->console->input.text[ConsoleRow - 2] == '\0');
+
+    free(Clipboard);
+    Clipboard = NULL;
+    hostFree(host);
+
+    puts("paste at buffer end ok");
+}
+
 static void testExportHelp(void)
 {
     Host* host = hostNew("export help smoke.md");
@@ -1148,6 +1648,12 @@ static void testExportHelp(void)
     assert(strstr(text, "| 1/16 | `0x0001` |"));
     assert(strstr(text, "| 15/16 | `0xEFFF` |"));
     assert(!strstr(text, "$FILL_PATTERNS$"));
+
+    // The platform-only commands are in the document, after the table.
+    const char* commands = strstr(text, "## Console commands");
+    const char* note = strstr(text, "also have `add <file>`");
+    const char* api = strstr(text, "## API functions");
+    assert(commands && note && api && commands < note && note < api);
 
     free(text);
     tic_fs_delfile(host->fs, "smoke.md");
@@ -2407,16 +2913,98 @@ static void testSiteAbsoluteCd(void)
     puts("console site absolute cd ok");
 }
 
+// A file listing longer than one screen is not cut off by the tab-complete
+// buffer: every name reaches the hint.
+static void testTabCompleteLongList(void)
+{
+    enum
+    {
+        Files = 80
+    };
+
+    Host* host = hostNewAt(consoleRoot(), NULL);
+    hostBoot(host);
+
+    char names[Files][TICNAME_MAX];
+    static const u8 Data = 0;
+
+    for(s32 i = 0; i < Files; i++)
+    {
+        snprintf(names[i], sizeof names[i], "tabtest%02d.tic", i);
+
+        bool saved = false;
+        tic_fs_save(host->fs, names[i], &Data, 1, onSaved, &saved);
+        assert(saved);
+    }
+
+    tic_sys_clipboard_set("load ");
+    pressKey(host, tic_key_v, tic_key_ctrl);
+    ConsoleAsk ask = hostTick(host);
+    assert(ask.kind == CONSOLE_ASK_NONE);
+
+    pressKey(host, tic_key_tab, 0);
+    hostTick(host);
+
+    // The first Tab inserts the shared prefix; the second lists the options.
+    pressKey(host, tic_key_tab, 0);
+    hostTick(host);
+
+    for(s32 i = 0; i < Files; i++)
+        assert(said(host, names[i]));
+
+    free(Clipboard);
+    Clipboard = NULL;
+
+    hostFreeEx(host);
+}
+
+#if defined(TIC_MODULE_EXT)
+// Shared builds register their languages at run time; the menu sorts by name
+// and the default is the lowest id (Lua).
+static void testScriptOrder(void)
+{
+    static const tic_script Early = {.id = 250, .name = "aaa"};
+    tic_add_script(&Early);
+
+    const tic_script** scripts = tic_scripts();
+    const tic_script* fallback = scripts[0];
+
+    assert(strcmp(fallback->name, "aaa") == 0);
+
+    for(s32 i = 1; scripts[i]; i++)
+    {
+        assert(strcmp(scripts[i - 1]->name, scripts[i]->name) < 0);
+
+        if(scripts[i]->id < fallback->id)
+            fallback = scripts[i];
+    }
+
+#if defined(TIC_BUILD_WITH_LUA)
+    assert(strcmp(fallback->name, "lua") == 0);
+#endif
+}
+#endif
+
 int main(void)
 {
     testMoves();
     testConfirmNo();
     testLoad();
+    testCommandFailure();
+    testLoadSection();
+    testImportScreenErrors();
+    testImportScreenData();
     testSave();
     testConfigDefault();
     testExportNative();
+    testExportOverCart();
+    testExportOverLoadedCart();
+    testExportBareNameOverLoadedCart();
     testExportProgress();
     testExportError();
+    testExportRetry();
+    testExportHtmlPageRetry();
+    testExportHtmlStubRetry();
     testReplay();
     testRunCountsOnAnswer();
     testExport(true);
@@ -2431,6 +3019,9 @@ int main(void)
     testCellLine();
     testCellBoxJunction();
     testMiddlePaste();
+    testWrapAtBufferEnd();
+    testHistoryAtBufferEnd();
+    testPasteAtBufferEnd();
     testExportHelp();
     testErrorLink();
     testShelfLogin();
@@ -2458,6 +3049,10 @@ int main(void)
     testFakeInline();
     testFakeLoad();
     testFakeSession();
+    testTabCompleteLongList();
+#if defined(TIC_MODULE_EXT)
+    testScriptOrder();
+#endif
 
     puts("moves ok / confirm ok / load ok / save ok / config ok / export ok / replay ok / run / help fill / help ram / error link / fs ok");
 

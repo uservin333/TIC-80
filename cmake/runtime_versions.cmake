@@ -117,9 +117,9 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/vendor/wasm3/source/wasm3.h")
 endif()
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/build/janet/janetconf.h")
-    file(STRINGS "${CMAKE_SOURCE_DIR}/build/janet/janetconf.h" JANET_VERSION_LINE REGEX "^#define JANET_VERSION \"[^\"]+\"")
+    file(STRINGS "${CMAKE_SOURCE_DIR}/build/janet/janetconf.h" JANET_VERSION_LINE REGEX "^#define JANET_VERSION +\"[^\"]+\"")
 elseif(EXISTS "${CMAKE_SOURCE_DIR}/vendor/janet/src/include/janet.h")
-    file(STRINGS "${CMAKE_SOURCE_DIR}/vendor/janet/src/include/janet.h" JANET_VERSION_LINE REGEX "^#define JANET_VERSION \"[^\"]+\"")
+    file(STRINGS "${CMAKE_SOURCE_DIR}/vendor/janet/src/include/janet.h" JANET_VERSION_LINE REGEX "^#define JANET_VERSION +\"[^\"]+\"")
 endif()
 
 if(JANET_VERSION_LINE)
@@ -141,9 +141,9 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/vendor/miniscript2/generated/CoreIntrinsics.g.cpp
     # MiniScript keeps its own version in the map its `version` intrinsic
     # returns; hostVersion beside it belongs to whatever application embeds
     # the runtime, so it is not this one.
-    file(STRINGS "${CMAKE_SOURCE_DIR}/vendor/miniscript2/generated/CoreIntrinsics.g.cpp" MINISCRIPT_VERSION_LINE REGEX "MapSet\\(\"miniscript\", \"[^\"]+\"\\)")
+    file(STRINGS "${CMAKE_SOURCE_DIR}/vendor/miniscript2/generated/CoreIntrinsics.g.cpp" MINISCRIPT_VERSION_LINE REGEX "const String CoreIntrinsics::MiniScriptVersion = \"[^\"]+\";")
     if(MINISCRIPT_VERSION_LINE)
-        string(REGEX REPLACE ".*MapSet\\(\"miniscript\", \"([^\"]+)\"\\).*" "\\1" MINISCRIPT_VERSION "${MINISCRIPT_VERSION_LINE}")
+        string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" MINISCRIPT_VERSION "${MINISCRIPT_VERSION_LINE}")
         set(TIC_RT_MINISCRIPT "MiniScript ${MINISCRIPT_VERSION}")
     endif()
 endif()

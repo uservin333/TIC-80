@@ -40,6 +40,15 @@ if(BUILD_TESTS)
         tic80_add_test(lua-test)
     endif()
 
+    if(BUILD_WITH_MOON)
+        # The MoonScript binding's outline: the parser alone, no runtime.
+        add_executable(moon-outline-test
+            ${CMAKE_SOURCE_DIR}/tests/moonoutline.c
+            ${CMAKE_SOURCE_DIR}/src/api/moonoutline.c
+        )
+        tic80_add_test(moon-outline-test)
+    endif()
+
     if(BUILD_WITH_FORTH)
         add_executable(forth-test ${CMAKE_SOURCE_DIR}/tests/forth.c)
         target_link_libraries(forth-test PRIVATE forth tic80core)
@@ -670,6 +679,16 @@ if(BUILD_TESTS)
     # private MEMFS hides the host's, so node gets the real filesystem.
     if(EMSCRIPTEN)
         target_link_options(api-bench PRIVATE -sENVIRONMENT=node -sNODERAWFS=1 -sEXIT_RUNTIME=1)
+    endif()
+
+    # The exported zip's entries carry a Unix mode; a zero external attribute
+    # made unzip create the exported page and cart as mode 0000 (#3044). A
+    # system kuba-zip has its own attributes, so only the vendored one can be
+    # pinned.
+    if(TIC_ZIP_VENDORED)
+        add_executable(zip-test ${CMAKE_SOURCE_DIR}/tests/zip.c)
+        target_link_libraries(zip-test PRIVATE zip)
+        tic80_add_test(zip-test)
     endif()
 
     # One target for the whole suite — what CI builds, so a test registered

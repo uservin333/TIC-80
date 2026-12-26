@@ -158,6 +158,10 @@ extern "C"
             // The music editor's tab, saved as the menubar switches it.
             bool musicTracker;
 
+            // The sprite editor's starting bit depth, saved as the editor
+            // toggles it.
+            tic_bpp spriteBpp;
+
             // The code editor's view and the bar's autohide, saved as the
             // menubar toggles change.
             bool codeAltFont;
@@ -186,12 +190,16 @@ extern "C"
 
     const tic_mem* studio_mem(Studio* studio);
     void studio_tick(Studio* studio, tic80_input input);
+    // The host's full key state for the tick; NULL reverts to the four keys
+    // the machine's RAM buffer carries.
+    void studio_keyboard_state(Studio* studio, const bool* state);
     void studio_sound(Studio* studio);
     void studio_load(Studio* studio, const char* file);
     void studio_keymapchanged(Studio* studio, tic_layout keyboardLayout);
     // A pad came or went; the studio puts it on its message bar.
     void studio_gamepad(Studio* studio, bool connected);
     bool studio_alive(Studio* studio);
+    bool studio_failed(Studio* studio);
     void studio_exit(Studio* studio);
     void studio_delete(Studio* studio);
     const StudioConfig* studio_config(const Studio* studio);

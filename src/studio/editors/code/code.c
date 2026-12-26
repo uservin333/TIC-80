@@ -730,37 +730,33 @@ static void setCursorPosition(Code* code, s32 cx, s32 cy)
 
 static void pageUp(Code* code)
 {
-    s32 column = 0;
     s32 line = 0;
-    getCursorPosition(code, &column, &line);
-    setCursorPosition(code, column, line > getCodeTextHeight(code) ? line - getCodeTextHeight(code) : 0);
+    getCursorPosition(code, NULL, &line);
+    setCursorPositionVisual(code, getVisualCursorColumn(code), line > getCodeTextHeight(code) ? line - getCodeTextHeight(code) : 0);
 }
 
 static void pageDown(Code* code)
 {
-    s32 column = 0;
     s32 line = 0;
-    getCursorPosition(code, &column, &line);
+    getCursorPosition(code, NULL, &line);
     s32 lines = getLinesCount(&code->text);
-    setCursorPosition(code, column, line < lines - getCodeTextHeight(code) ? line + getCodeTextHeight(code) : lines);
+    setCursorPositionVisual(code, getVisualCursorColumn(code), line < lines - getCodeTextHeight(code) ? line + getCodeTextHeight(code) : lines);
 }
 
 static void halfPageUp(Code* code)
 {
     s32 half = getCodeTextHeight(code) / 2;
-    s32 column = 0;
     s32 line = 0;
-    getCursorPosition(code, &column, &line);
-    setCursorPosition(code, column, line > half ? line - half : 0);
+    getCursorPosition(code, NULL, &line);
+    setCursorPositionVisual(code, getVisualCursorColumn(code), line > half ? line - half : 0);
 }
 static void halfPageDown(Code* code)
 {
     s32 half = getCodeTextHeight(code) / 2;
-    s32 column = 0;
     s32 line = 0;
-    getCursorPosition(code, &column, &line);
+    getCursorPosition(code, NULL, &line);
     s32 lines = getLinesCount(&code->text);
-    setCursorPosition(code, column, line < lines - half ? line + half : lines);
+    setCursorPositionVisual(code, getVisualCursorColumn(code), line < lines - half ? line + half : lines);
 }
 
 static void deleteChar(Code* code)
@@ -938,6 +934,7 @@ static void updateTextOptions(Code* code)
     const CodeOptions* options = &code->view->options;
     const struct tic_script* script = options->script;
     const bool scriptChanged = code->text.options.script != script;
+    const bool tabSizeChanged = code->text.options.tabSize != options->tabSize;
 
     code->text.options = (TextOptions){
         .script = script,
@@ -946,6 +943,10 @@ static void updateTextOptions(Code* code)
         .structuredEdit = options->structuredEdit,
         .autoDelimiters = options->autoDelimiters,
     };
+
+    // The stored column is in cells, and a cell depends on the tab size.
+    if(tabSizeChanged)
+        updateColumn(&code->text);
 
     // The language changed, or the first real view replaced the placeholder:
     // re-colour the text; the edits parse on their own.
@@ -1842,7 +1843,13 @@ static void processMouse(Code* code)
     getWidths(code, &gutterWidth, &codeWidth);
     tic_rect rect = {gutterWidth, code->view->editorTop, codeWidth, getCodeHeight(code)};
 
-    if(mousePos(code, &rect))
+    // A selection drag that started here keeps going once the pointer leaves
+    // the panel — the menubar's band included — so the view can scroll past
+    // its top and bottom edges.
+    const bool over = mousePos(code, &rect);
+    const bool selecting = mouseDown(code, &rect, tic_mouse_left);
+
+    if(over || selecting)
     {
         bool useDrag = mouseDown(code, &rect, tic_mouse_right);
         ui_cursor(code->tic, useDrag ? tic_cursor_hand : tic_cursor_ibeam);
@@ -1881,10 +1888,17 @@ static void processMouse(Code* code)
                     s32 my = tic_api_mouse(tic).y;
 
                     s32 x = (mx - rect.x) / getFontWidth(code);
-                    s32 y = (my - rect.y) / STUDIO_TEXT_HEIGHT;
+                    s32 y = (my - rect.y) / STUDIO_TEXT_HEIGHT + code->scroll.y;
+
+                    // Past an edge, aim one line outside the visible band so
+                    // updateEditor scrolls the view toward the pointer.
+                    if(my < rect.y)
+                        y = code->scroll.y - 1;
+                    else if(my >= rect.y + rect.h)
+                        y = code->scroll.y + getCodeTextHeight(code);
 
                     char* position = code->text.cursor.position;
-                    setCursorPositionVisual(code, x + code->scroll.x, y + code->scroll.y);
+                    setCursorPositionVisual(code, x + code->scroll.x, MAX(y, 0));
 
                     if(tic_api_key(tic, tic_key_shift))
                     {

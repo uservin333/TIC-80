@@ -1,6 +1,6 @@
 /* The map editor links without the studio: this file builds the map and the
  * world with the keyboard, the mouse, the ui, the clipboard and the history
- * modules and a fake host that records the two asks.
+ * modules and a fake host that records the two asks and the sheet depth.
  *
  * Target map-editor-test in cmake/tests.cmake; `ctest -R map-editor` runs it.
  */
@@ -236,6 +236,50 @@ static void testFill(void)
     puts("fill ok");
 }
 
+// A selection started before a right-drag scroll keeps its start and tracks
+// the cell under the pointer in the moved view (issue #1542).
+static void testSelectionScroll(void)
+{
+    setup();
+
+    noKeys();
+    keyFrame(tic_key_3);
+    assert(Map_.mode == MAP_SELECT_MODE);
+
+    // Start at cell (1, 2).
+    pointer(8, 16);
+    leftDown(8, 16);
+    frame();
+    assert(Map_.select.drag);
+    assert(Map_.select.rect.x == 1 && Map_.select.rect.y == 2);
+
+    // Grab the view low on the map and drag it up: the map scrolls down.
+    pointer(8, 112);
+    leftDown(8, 16);
+    Mouse[tic_mouse_right] = (MouseState){.down = true, .start = {8, 112}, .end = {8, 112}};
+    frame();
+
+    pointer(8, 80);
+    leftDown(8, 16);
+    Mouse[tic_mouse_right] = (MouseState){.down = true, .start = {8, 112}, .end = {8, 80}};
+    frame();
+
+    assert(Map_.scroll.y == 32);
+    assert(Map_.select.rect.x == 1 && Map_.select.rect.y == 2);
+    assert(Map_.select.rect.h == 13); // (1,2)..(1,14)
+
+    // Release the view and extend the selection further with the left alone.
+    Mouse[tic_mouse_right] = (MouseState){0};
+    pointer(8, 120);
+    leftDown(8, 16);
+    frame();
+
+    assert(Map_.select.rect.y == 2);
+    assert(Map_.select.rect.h == 18); // (1,2)..(1,19)
+
+    puts("selection scroll ok");
+}
+
 static void testSelectionClipboard(void)
 {
     setup();
@@ -344,6 +388,59 @@ static void testAsks(void)
     puts("asks ok");
 }
 
+static tic_bpp ChangedBpp;
+static s32 ChangedCalls;
+
+static void bppChanged(void* host, tic_bpp bpp)
+{
+    (void)host;
+    ChangedBpp = bpp;
+    ChangedCalls++;
+}
+
+// The map editor's depth is the host's one sheet depth: a new editor starts
+// where the option says, and a toggle reports the choice back (issue #1995).
+static void testBppSharedWithHost(void)
+{
+    setup();
+
+    // setup() leaves the depth unset: the editor falls back to 4bpp.
+    assert(Map_.sheet.blit.mode == tic_bpp_4);
+
+    Deps.bpp = tic_bpp_2;
+    Deps.bppChanged = bppChanged;
+    ChangedCalls = 0;
+    initMap(&Map_, &Deps, &Tic->cart.banks[0].map);
+    assert(Map_.sheet.blit.mode == tic_bpp_2);
+    assert(Map_.sheet.blit.pages == 2);
+
+    // The sync lands even while the sheet is mid-animation: an inactive map
+    // editor is not ticked, so a skipped depth would stay stale.
+    map_toggle_sheet(&Map_);
+    mapSetBpp(&Map_, tic_bpp_1);
+    assert(Map_.sheet.blit.mode == tic_bpp_1);
+    assert(Map_.sheet.blit.pages == 4);
+    assert(ChangedCalls == 1 && ChangedBpp == tic_bpp_1);
+
+    // Repeating the same depth is not a change to report or save.
+    mapSetBpp(&Map_, tic_bpp_1);
+    assert(ChangedCalls == 1);
+
+    // A shallower sheet clamps a page the new depth cannot address: 1bpp page
+    // 3 becomes 2bpp page 1 (segment 5, not 7).
+    Map_.sheet.blit.page = 3;
+    mapSetBpp(&Map_, tic_bpp_2);
+    assert(Map_.sheet.blit.page == 1);
+    assert(tic_blit_calc_segment(&Map_.sheet.blit) == 5);
+
+    // Anything but 1/2/4 is not a depth: a new editor starts at 4bpp.
+    Deps.bpp = (tic_bpp)3;
+    initMap(&Map_, &Deps, &Tic->cart.banks[0].map);
+    assert(Map_.sheet.blit.mode == tic_bpp_4);
+
+    puts("map bpp ok");
+}
+
 static void testWorld(void)
 {
     setup();
@@ -409,9 +506,11 @@ int main(void)
     testDrawUndoRedo();
     testFill();
     testSelectionClipboard();
+    testSelectionScroll();
     testClipboardGesture();
     testPointerOwned();
     testAsks();
+    testBppSharedWithHost();
     testWorld();
 
     free(Clipboard);

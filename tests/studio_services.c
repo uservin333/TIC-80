@@ -240,6 +240,38 @@ static void testFilesystem(tic_fs* fs)
     puts("fs ok");
 }
 
+static void testSaveWorking(tic_fs* fs)
+{
+    // A mount with no local storage, as the site: the working-directory write
+    // fails and the capture goes to the app root.
+    tic_fs_changedir(fs, "site-mount");
+
+    const char* path = tic_fs_savefile(fs, "shot.gif", "gif", 3);
+    assert(path);
+
+    char saved[TICNAME_MAX * 3];
+    snprintf(saved, sizeof saved, "%s", path);
+    assert(strcmp(saved, tic_fs_pathroot(fs, "shot.gif")) == 0);
+    assert(fs_exists(tic_fs_pathroot(fs, "shot.gif")));
+
+    tic_fs_homedir(fs);
+    tic_fs_delfile(fs, "shot.gif");
+
+    // A local directory keeps the capture where the prompt points.
+    tic_fs_changedir(fs, "downloads");
+
+    path = tic_fs_savefile(fs, "shot.gif", "gif", 3);
+    assert(path);
+    snprintf(saved, sizeof saved, "%s", path);
+    assert(strcmp(saved, tic_fs_path(fs, "shot.gif")) == 0);
+    assert(fs_exists(tic_fs_pathroot(fs, "downloads/shot.gif")));
+
+    tic_fs_delfile(fs, "shot.gif");
+    tic_fs_dirback(fs);
+
+    puts("save working ok");
+}
+
 static void testConfig(tic_mem* tic, tic_fs* fs)
 {
     Host host = {0};
@@ -258,6 +290,7 @@ static void testConfig(tic_mem* tic, tic_fs* fs)
     first->data.options.volume = 9;
 #if defined(BUILD_EDITORS)
     first->data.options.codeMinimap = true;
+    first->data.options.spriteBpp = tic_bpp_2;
 #endif
     first->saveOptions(first);
 
@@ -278,6 +311,7 @@ static void testConfig(tic_mem* tic, tic_fs* fs)
     assert(second->data.options.volume == 9);
 #if defined(BUILD_EDITORS)
     assert(second->data.options.codeMinimap);
+    assert(second->data.options.spriteBpp == tic_bpp_2);
 #endif
 
     freeConfig(first);
@@ -386,6 +420,18 @@ static void testCart(tic_mem* tic, tic_fs* fs)
     assert(host.loaded == 2);
     assert(strcmp(cart.name, "smoke.tic") == 0);
     assert(tic_tool_peek4(tic->cart.bank0.tiles.data[3].data, 0) == 0xa);
+
+    // A mounted cart's bare save still goes to the mount.
+    {
+        s32 saved = host.saved;
+        SaveAnswer bare = {0};
+        rom_save_cart(&deps, NULL, onSaveAnswer, &bare);
+        assert(bare.done);
+        assert(bare.result.code == FS_OK);
+        assert(strcmp(bare.name, "smoke.tic") == 0);
+        assert(host.saved == saved + 1);
+        assert(!cart.launched);
+    }
 
     // The site: list, hash lookup and fetch are the filesystem's; its name is the cart's.
     {
@@ -569,6 +615,34 @@ static void testCart(tic_mem* tic, tic_fs* fs)
         assert(strcmp(cart.name, "drop.tic") == 0);
         assert(strcmp(cart.path, drop) == 0);
         assert(tic_tool_peek4(tic->cart.bank0.tiles.data[3].data, 0) == 0xa);
+        assert(cart.launched);
+
+        // A bare save goes back to the dropped file, not the mount.
+        tic_tool_poke4(tic->cart.bank0.tiles.data[3].data, 0, 0x6);
+
+        SaveAnswer back = {0};
+        s32 saved = host.saved;
+        rom_save_cart(&deps, NULL, onSaveAnswer, &back);
+        assert(back.done);
+        assert(back.result.code == FS_OK);
+        assert(host.saved == saved + 1);
+        assert(strcmp(cart.path, drop) == 0);
+
+        {
+            s32 writtenSize = 0;
+            void* written = fs_read(drop, &writtenSize);
+            assert(written);
+
+            u8* expected = malloc(TIC_CART_SAVE_SIZE);
+            assert(expected);
+            const s32 expectedSize = tic_cart_save(&tic->cart, expected);
+
+            assert(writtenSize == expectedSize);
+            assert(memcmp(written, expected, writtenSize) == 0);
+
+            free(expected);
+            free(written);
+        }
 
         tic_fs_homedir(fs);
         assert(remove(drop) == 0);
@@ -617,7 +691,7 @@ static void testCart(tic_mem* tic, tic_fs* fs)
         assert(configSaved.done);
         assert(configSaved.result.code == FS_OK);
     }
-    assert(host.saved == 3);
+    assert(host.saved == 5);
     assert(host.changed == 2);
 
     freeConfig(config);
@@ -643,6 +717,7 @@ int main(void)
     assert(tic);
 
     testFilesystem(fs);
+    testSaveWorking(fs);
     testConfig(tic, fs);
     testCart(tic, fs);
 

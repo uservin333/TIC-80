@@ -170,6 +170,7 @@ typedef struct
     bool has_bdr;
 #endif
     bool initialized;
+    bool failed;
 } tic_core_state_data;
 
 #if defined(BUILD_RENDER_CACHE)
@@ -198,7 +199,10 @@ typedef struct
 
     s32 samplerate;
     tic_tick_data* data;
+    // The host's full key state when it has one; NULL means the four keys in RAM.
+    const bool* keyboard_state;
     tic_core_state_data state;
+    u32 resets;
 
 #if defined(BUILD_RENDER_CACHE)
     struct
@@ -239,6 +243,7 @@ typedef struct
 } tic_core;
 
 void tic_core_tick_io(tic_mem* memory);
+void tic_core_set_keyboard_state(tic_mem* memory, const bool* keys);
 void tic_core_sound_tick_start(tic_mem* memory);
 void tic_core_sound_tick_end(tic_mem* memory);
 

@@ -321,6 +321,13 @@ struct Studio
     // What the console reads of the host: the host refreshes it before every
     // tick it gives the console.
     ConsoleView consoleView;
+    // studioCartChanged as of the last frame a console command could start
+    // (see renderStudio), and whether the console was in front last frame.
+    struct
+    {
+        bool cartChanged;
+        bool wasFront;
+    } consoleHash;
 #endif
 
 #if defined(BUILD_SURF)
@@ -1807,6 +1814,33 @@ static void refreshEditorView(Studio* studio)
 }
 #endif
 
+#if defined(BUILD_EDITORS)
+// The sheet bit depth: the next session starts there, and every bank editor,
+// sprite and map, follows the one choice.
+static void onSheetBppChanged(void* host, tic_bpp bpp)
+{
+    static bool applying;
+    if(applying) return;
+
+    Studio* studio = host;
+
+    studio->config->data.options.spriteBpp = bpp;
+    studio->config->saveOptions(studio->config);
+
+    applying = true;
+
+    for(s32 i = 0; i < TIC_EDITOR_BANKS; i++)
+        if(studio->banks.sprite[i])
+            spriteSetBpp(studio->banks.sprite[i], bpp);
+
+    for(s32 i = 0; i < TIC_EDITOR_BANKS; i++)
+        if(studio->banks.map[i])
+            mapSetBpp(studio->banks.map[i], bpp);
+
+    applying = false;
+}
+#endif
+
 static void initModules(Studio* studio)
 {
 #if defined(BUILD_EDITORS)
@@ -1838,6 +1872,8 @@ static void initModules(Studio* studio)
             .host = studio,
             .tic = tic,
             .mouse = studio->mouse.state,
+            .bpp = getConfig(studio)->options.spriteBpp,
+            .bppChanged = onSheetBppChanged,
             .openWorld = mapOpenWorld,
             .openMap = mapOpenMap,
         };
@@ -1859,6 +1895,8 @@ static void initModules(Studio* studio)
             .host = studio,
             .tic = tic,
             .mouse = studio->mouse.state,
+            .bpp = getConfig(studio)->options.spriteBpp,
+            .bppChanged = onSheetBppChanged,
             .tooltip = spriteTooltip,
         };
 
@@ -2227,14 +2265,17 @@ static void stopVideoRecord(Studio* studio)
     char filename[TICNAME_MAX];
     generateScreenshotName(studio, ".gif", filename);
 
-    // Now that it has found an available filename, save it.
-    if(fs_write(tic_fs_path(studio->fs, filename), result.data, (s32)(result.dataSize)))
+    // Now that it has found an available filename, save it: the working
+    // directory, or the root when it cannot take the file.
+    const char* path = tic_fs_savefile(studio->fs, filename, result.data, (s32)(result.dataSize));
+
+    if(path)
     {
         char msg[TICNAME_MAX + sizeof " saved :)"];
         sprintf(msg, "%s saved :)", filename);
         showPopupMessage(studio, msg);
 
-        tic_sys_open_path(tic_fs_path(studio->fs, filename));
+        tic_sys_open_path(path);
     }
     else
         showPopupMessage(studio, "error: file not saved :(");
@@ -2793,12 +2834,30 @@ static void renderStudio(Studio* studio)
 #if defined(BUILD_EDITORS)
         // What the console reads of the host, fresh before its tick; the
         // startup tick the mode has not caught up with says it is not in front.
+        //
+        // studioCartChanged hashes the whole cartridge, about a megabyte; on
+        // the ESP32-P4 badges that is 40 to 75 ms, every frame the console is
+        // in front with a cart loaded. The console only reads it when it runs
+        // a command, and in the console the cart only changes through one, so
+        // it is worked out when the console comes to the front and whenever
+        // Enter (either one) or a mouse button is down: the frames a command
+        // can start.
         if(studio->mode == TIC_CONSOLE_MODE)
+        {
+            const tic80_mouse* mouse = &studio->tic->ram->input.mouse;
+
+            if(!studio->consoleHash.wasFront || tic_api_key(studio->tic, tic_key_return) ||
+               tic_api_key(studio->tic, tic_key_numpadenter) || mouse->left || mouse->right)
+                studio->consoleHash.cartChanged = studioCartChanged(studio);
+
             studio->consoleView = (ConsoleView){
                 .inFront = true,
-                .cartChanged = studioCartChanged(studio),
+                .cartChanged = studio->consoleHash.cartChanged,
                 .pointerOwned = menubar_owns_pointer(&studio->menubar, studio->tic),
             };
+        }
+
+        studio->consoleHash.wasFront = studio->mode == TIC_CONSOLE_MODE;
 #endif
 
 #if defined(BUILD_EDITORS)
@@ -3119,15 +3178,16 @@ static void blitCursor(Studio* studio)
     if(studio->mouse.idle < CURSOR_HIDE_TICKS && tic->input.mouse && !m->relative && (s32)m->y < TIC80_FULLHEIGHT)
     {
         s32 sprite = CLAMP(cursorSprite(studio), 0, TIC_BANK_SPRITES - 1);
-        const tic_bank* bank = &tic->cart.bank0;
-        const tic_tile* tile = &bank->sprites.data[sprite];
+        const tic_tile* tile;
+        const tic_palette* pal;
 
         tic_point hot = {0};
 
         if(tic->ram->vram.vars.cursor.system)
         {
-            bank = &getConfig(studio)->cart->bank0;
+            const tic_bank* bank = &getConfig(studio)->cart->bank0;
             tile = &bank->tiles.data[CURSOR_TILE_FIRST + sprite];
+            pal = &bank->palette.vbank0;
             hot = (tic_point[]){
                 {0, 0},
                 {3, 0},
@@ -3135,10 +3195,16 @@ static void blitCursor(Studio* studio)
                 {3, 0},
             }[CLAMP(sprite, 0, 3)];
         }
-        else if(sprite == 0)
-            return;
+        else
+        {
+            // The cart pokes the live bank in RAM; the cartridge image only
+            // catches up on save or sync.
+            if(sprite == 0)
+                return;
 
-        const tic_palette* pal = &bank->palette.vbank0;
+            tile = &tic->ram->sprites.data[sprite];
+            pal = &tic->ram->vram.palette;
+        }
 
         tic_point s = {m->x - hot.x, m->y - hot.y};
         u32* dst = tic->product.screen + TIC80_FULLWIDTH * s.y + s.x;
@@ -3219,6 +3285,11 @@ void studioAutoSave(Studio* studio)
 const tic_mem* studio_mem(Studio* studio)
 {
     return getMemory(studio);
+}
+
+void studio_keyboard_state(Studio* studio, const bool* state)
+{
+    tic_core_set_keyboard_state(studio->tic, state);
 }
 
 void studio_tick(Studio* studio, tic80_input input)
@@ -3589,6 +3660,16 @@ void studio_keymapchanged(Studio* studio, tic_layout keyboardLayout)
 bool studio_alive(Studio* studio)
 {
     return studio->alive;
+}
+
+bool studio_failed(Studio* studio)
+{
+#if defined(BUILD_EDITORS)
+    return studio->console && console_failed(studio->console);
+#else
+    (void)studio;
+    return false;
+#endif
 }
 
 #if defined(TIC_MODULE_EXT)

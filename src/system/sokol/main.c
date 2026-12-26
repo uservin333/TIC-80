@@ -88,6 +88,9 @@ static struct
     {
         bool state[tic_keys_count];
         bool pressed[tic_keys_count];
+        // Every key down this tick: the RAM buffer carries four, the gamepad
+        // mapping asks for any of them.
+        bool full[tic_keys_count];
         // Characters arrive faster than the machine ticks; a single slot would
         // keep only the last of a burst. `taken` is the frame's answer to
         // whether anything wanted them.
@@ -715,15 +718,25 @@ static void build_input(void)
     const ControlsState* controls = controls_state();
 #endif
 
-    for(tic_key i = 0; i < tic_keys_count && c < TIC80_KEY_BUFFER; i++)
-        if(platform.keyboard.state[i] || platform.keyboard.pressed[i]
+    for(tic_key i = 0; i < tic_keys_count; i++)
+    {
+        bool down = platform.keyboard.state[i] || platform.keyboard.pressed[i];
+
 #if defined(TOUCH_INPUT_SUPPORT)
-           // The on-screen keyboard's escape is the menu, not a key to hold,
-           // and is written below as the edge it is.
-           || (controls->visible && controls->keys[i] && i != tic_key_escape)
+        // The on-screen keyboard's escape is the menu, not a key to hold, and
+        // is written below as the edge it is.
+        if(controls->visible && controls->keys[i] && i != tic_key_escape)
+            down = true;
 #endif
-        )
+
+        platform.keyboard.full[i] = down;
+
+        if(down && c < TIC80_KEY_BUFFER)
             input->keyboard.keys[c++] = i;
+    }
+
+    // The mapping reads the whole state; the buffer keeps its four keys.
+    studio_keyboard_state(platform.studio, platform.keyboard.full);
 
     while(c < TIC80_KEY_BUFFER)
         input->keyboard.keys[c++] = tic_key_unknown;
@@ -1710,24 +1723,27 @@ static bool cli_requested(s32 argc, char** argv)
     return false;
 }
 
-// The console-only run: the studio's commands over the ticks, no window. False
-// when the studio says the flag was another option's value after all.
-static bool run_cli(void)
+// The console-only run: the studio's commands over the ticks, no window. A
+// negative result means the studio says the flag was another option's value
+// after all; otherwise it is the process status, set by the console's errors.
+static int run_cli(void)
 {
     Studio* studio = create_studio(1);
 
     if(!studio_config(studio)->cli)
     {
         studio_delete(studio);
-        return false;
+        return -1;
     }
 
     while(!studio_alive(studio))
         studio_tick(studio, platform.input);
 
+    const int status = studio_failed(studio) ? 1 : 0;
+
     studio_delete(studio);
 
-    return true;
+    return status;
 }
 
 #if defined(_WIN32)
@@ -1799,8 +1815,13 @@ int main(int argc, char* argv[])
     const bool command = command_requested(argc, argv);
 #endif
 
-    if(cli && run_cli())
-        return 0;
+    if(cli)
+    {
+        const int status = run_cli();
+
+        if(status >= 0)
+            return status;
+    }
 
 #if defined(_WIN32)
     win32_console_detach_if_gui(cli || command);
